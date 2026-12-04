@@ -405,8 +405,9 @@ func (c *SessionController) Snapshot() MobileSnapshot {
 		return snap
 	}
 	c.mu.RLock()
-	rp := strings.ToLower(strings.TrimSpace(c.cfg.RoutingProfile))
+	cfg := c.cfg
 	c.mu.RUnlock()
+	rp := strings.ToLower(strings.TrimSpace(cfg.RoutingProfile))
 	if rp != "balanced" && rp != "sticky" {
 		rp = DefaultRoutingProfile
 	}
@@ -414,10 +415,10 @@ func (c *SessionController) Snapshot() MobileSnapshot {
 		CoreVersion:    CoreVersionString,
 		State:          CtrlStopped,
 		RoutingProfile: rp,
-		LocalHost:      c.cfg.LocalHost,
-		LocalPort:      int(c.cfg.LocalPort),
-		LocalAddr:      c.cfg.LocalAddr(),
-		V2RayNGURI:     BuildV2RayNGProfileURI(c.cfg.LocalHost, c.cfg.LocalPort),
+		LocalHost:      cfg.LocalHost,
+		LocalPort:      int(cfg.LocalPort),
+		LocalAddr:      cfg.LocalAddr(),
+		V2RayNGURI:     BuildV2RayNGProfileURI(cfg.LocalHost, cfg.LocalPort),
 	}
 }
 
@@ -699,11 +700,21 @@ func (c *SessionController) runSession() {
 	creds := NewCredentialManager(c.apiClient, c.cfg.GitHubToken, c.cfg.CodespaceName)
 	creds.SetLogger(eventLogger)
 
+	c.mu.RLock()
+	cfgCopy := c.cfg
+	c.mu.RUnlock()
+	initRP := strings.ToLower(strings.TrimSpace(cfgCopy.RoutingProfile))
+	if initRP != "balanced" && initRP != "sticky" {
+		initRP = DefaultRoutingProfile
+	}
+	cfgCopy.StopOnExit = c.stopOnExit.Load()
+	cfgCopy.RoutingProfile = initRP
+
 	var transport WorkerTransport
 	if c.overrides.TransportFactory != nil {
-		transport = c.overrides.TransportFactory(c.cfg, creds, c.resolver, hb, eventLogger)
+		transport = c.overrides.TransportFactory(cfgCopy, creds, c.resolver, hb, eventLogger)
 	} else {
-		transport = NewDevTunnelSSHTransport(c.cfg, creds, c.resolver, hb, eventLogger)
+		transport = NewDevTunnelSSHTransport(cfgCopy, creds, c.resolver, hb, eventLogger)
 	}
 
 	stopFn := c.overrides.StopCodespace
@@ -717,16 +728,6 @@ func (c *SessionController) runSession() {
 	if hooks.UnderlayProbeFunc == nil && c.overrides.TransportFactory == nil {
 		hooks.UnderlayProbeFunc = MeasureUnderlayBaseline
 	}
-
-	c.mu.RLock()
-	initRP := strings.ToLower(strings.TrimSpace(c.cfg.RoutingProfile))
-	c.mu.RUnlock()
-	if initRP != "balanced" && initRP != "sticky" {
-		initRP = DefaultRoutingProfile
-	}
-	cfgCopy := c.cfg
-	cfgCopy.StopOnExit = c.stopOnExit.Load()
-	cfgCopy.RoutingProfile = initRP
 	sup := NewSupervisor(cfgCopy, eventLogger, SupervisorDeps{
 		Transport:     transport,
 		StopCodespace: stopFn,
@@ -865,8 +866,9 @@ func (c *SessionController) publishSnapshotNow() {
 	sessAt := c.sessionAt
 	nt := c.networkType
 	metered := c.isMetered
-	rp := strings.ToLower(strings.TrimSpace(c.cfg.RoutingProfile))
+	cfg := c.cfg
 	c.mu.RUnlock()
+	rp := strings.ToLower(strings.TrimSpace(cfg.RoutingProfile))
 	if rp != "balanced" && rp != "sticky" {
 		rp = DefaultRoutingProfile
 	}
@@ -878,16 +880,16 @@ func (c *SessionController) publishSnapshotNow() {
 		}
 	}
 
-	localHost := c.cfg.LocalHost
-	localPort := c.cfg.LocalPort
-	localAddr := c.cfg.LocalAddr()
+	localHost := cfg.LocalHost
+	localPort := cfg.LocalPort
+	localAddr := cfg.LocalAddr()
 
 	snap := MobileSnapshot{
 		CoreVersion:     CoreVersionString,
 		State:           st,
 		SupervisorState: StateShutdown,
 		PowerState:      PowerActive,
-		CodespaceName:   c.cfg.CodespaceName,
+		CodespaceName:   cfg.CodespaceName,
 		LocalHost:       localHost,
 		LocalPort:       int(localPort),
 		LocalAddr:       localAddr,
@@ -895,9 +897,9 @@ func (c *SessionController) publishSnapshotNow() {
 		NetworkType:     nt,
 		IsMetered:       metered,
 		AppInForeground: c.appInForeground.Load(),
-		PoolSize:        c.cfg.PoolSize,
+		PoolSize:        cfg.PoolSize,
 		RoutingProfile:  rp,
-		MaxActiveConns:  c.cfg.MaxActiveConns,
+		MaxActiveConns:  cfg.MaxActiveConns,
 		UptimeSec:       uptimeSec,
 		LastError:       lastErr,
 		Workers:         []TunnelSnapshot{},
