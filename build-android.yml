@@ -1,0 +1,281 @@
+name: Build NetShaper Android (.aar + GitHub APKs + Play .aab)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # Go 1.26.x matches go.mod requirements of golang.org/x/crypto/x509roots/fallback & golang.org/x/mobile@latest.
+      - name: Set up Go 1.26
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.0'
+
+      - name: Configure Preinstalled Android SDK & Install Platform 36, Build-Tools 36.0.0 & NDK 28.2
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -name sdkmanager -type f 2>/dev/null | head -n 1)"
+          fi
+          echo "Using sdkmanager: $SDKMANAGER (SDK_ROOT=$SDK_ROOT)"
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+          NDK_DIR="$SDK_ROOT/ndk/28.2.13676358"
+          test -d "$NDK_DIR"
+          {
+            echo "ANDROID_HOME=$SDK_ROOT"
+            echo "ANDROID_SDK_ROOT=$SDK_ROOT"
+            echo "ANDROID_NDK_HOME=$NDK_DIR"
+          } >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+
+      - name: Gate 1 — Verify Untouched Windows v7.0 Zero-Regression
+        run: python3 verify_static.py
+
+      - name: Gate 2 — Verify & Race-Test Pure-Go mobilecore (MT-01..MT-62)
+        working-directory: mobilecore
+        run: |
+          set -euo pipefail
+          python3 verify_mobile_parity.py
+          go vet ./...
+          GOOS=linux GOARCH=arm64 go build ./...
+          GOOS=linux GOARCH=arm go build ./...
+          go test -race -v -count=1 ./...
+
+      - name: Gate 3 — Verify Cross-Boundary Android Static Parity
+        run: python3 android/verify_android_parity.py
+
+      - name: Gate 4 — Build Deterministic 16KB-Aligned Multi-ABI netshaper-core.aar (arm64, arm, amd64)
+        working-directory: mobilecore
+        env:
+          CGO_ENABLED: '1'
+          CGO_LDFLAGS: '-O2 -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384'
+          GOFLAGS: '-buildvcs=false'
+        run: |
+          set -euo pipefail
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          go install golang.org/x/mobile/cmd/gobind@latest
+          export PATH="$PATH:$(go env GOPATH)/bin"
+          gomobile init
+          go get golang.org/x/mobile/bind
+          mkdir -p ../android/app/libs
+          gomobile bind -v \
+            -trimpath \
+            -target=android/arm64,android/arm,android/amd64 \
+            -androidapi=26 \
+            -ldflags="-s -w -buildid=" \
+            -o ../android/app/libs/netshaper-core.aar \
+            .
+
+      - name: Gate 5 — Strict Per-Segment 16KB ELF Alignment (PT_LOAD >= 0x4000 & GNU_RELRO)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          import zipfile
+
+          aar_path = "android/app/libs/netshaper-core.aar"
+          abis = ("arm64-v8a", "x86_64")
+
+          with tempfile.TemporaryDirectory() as tmpdir:
+              with zipfile.ZipFile(aar_path, "r") as zf:
+                  for abi in abis:
+                      member = f"jni/{abi}/libgojni.so"
+                      so_path = os.path.join(tmpdir, f"libgojni_{abi}.so")
+                      with zf.open(member) as src, open(so_path, "wb") as dst:
+                          dst.write(src.read())
+
+                      out = subprocess.check_output(["readelf", "-lW", so_path], text=True)
+                      loads = []
+                      relros = []
+                      for line in out.splitlines():
+                          parts = line.split()
+                          if not parts:
+                              continue
+                          if parts[0] == "LOAD":
+                              loads.append(parts)
+                          elif parts[0] == "GNU_RELRO":
+                              relros.append(line.strip())
+
+                      assert loads, f"FAIL: {abi} has no PT_LOAD segments"
+                      for seg in loads:
+                          align = int(seg[-1], 16)
+                          assert align >= 0x4000, (
+                              f"FAIL: {abi} PT_LOAD segment alignment {hex(align)} < 0x4000: {' '.join(seg)}"
+                          )
+                      print(f"OK: {abi} verified {len(loads)} PT_LOAD segments all >= 0x4000")
+                      for relro in relros:
+                          print(f"OK: {abi} GNU_RELRO: {relro}")
+          PY
+
+      - name: Decode Optional Publisher Release Keystore
+        id: keystore
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -n "${RELEASE_KEYSTORE_BASE64:-}" ]; then
+            echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > "${RUNNER_TEMP}/release.jks"
+            echo "keystore_path=${RUNNER_TEMP}/release.jks" >> "$GITHUB_OUTPUT"
+            echo "has_keystore=true" >> "$GITHUB_OUTPUT"
+            echo "Publisher JKS Release keystore decoded successfully."
+          else
+            echo "::warning::RELEASE_KEYSTORE_BASE64 secret not configured — Release builds will use debug signing (test builds only; tagged releases fail fast)."
+            echo "keystore_path=" >> "$GITHUB_OUTPUT"
+            echo "has_keystore=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Gradle 8.11.1 (No Repo gradlew Required)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Gate 6A — Build GitHub Flavor Release & Debug APKs (Universal + ABI Splits)
+        working-directory: android
+        env:
+          RELEASE_KEYSTORE_PATH: ${{ steps.keystore.outputs.keystore_path }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          HAS_KEYSTORE: ${{ steps.keystore.outputs.has_keystore }}
+        run: |
+          set -euo pipefail
+          SIGN_FLAG=""
+          if [[ "${GITHUB_REF:-}" == refs/tags/* || "${HAS_KEYSTORE:-false}" == "true" ]]; then
+            SIGN_FLAG="-PrequireReleaseSigning=true"
+          fi
+          gradle assembleGithubRelease assembleGithubDebug $SIGN_FLAG --no-daemon
+
+      - name: Gate 6B — Build Google Play Flavor Release App Bundle (.aab)
+        working-directory: android
+        env:
+          RELEASE_KEYSTORE_PATH: ${{ steps.keystore.outputs.keystore_path }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          HAS_KEYSTORE: ${{ steps.keystore.outputs.has_keystore }}
+        run: |
+          set -euo pipefail
+          SIGN_FLAG=""
+          if [[ "${GITHUB_REF:-}" == refs/tags/* || "${HAS_KEYSTORE:-false}" == "true" ]]; then
+            SIGN_FLAG="-PrequireReleaseSigning=true"
+          fi
+          gradle bundlePlayRelease $SIGN_FLAG --no-daemon
+
+      - name: Gate 7 — Verify Play Manifest, 16KB Zipalign, APK Permissions & AAB Bundletool Compliance
+        run: |
+          set -euo pipefail
+
+          PLAY_MANIFEST="android/app/build/intermediates/merged_manifest/playRelease/processPlayReleaseMainManifest/AndroidManifest.xml"
+          test -f "$PLAY_MANIFEST"
+          for banned in \
+            REQUEST_IGNORE_BATTERY_OPTIMIZATIONS \
+            ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS \
+            SCHEDULE_EXACT_ALARM \
+            USE_EXACT_ALARM \
+            QUERY_ALL_PACKAGES \
+            SYSTEM_ALERT_WINDOW \
+            RECEIVE_BOOT_COMPLETED; do
+            if grep -q "$banned" "$PLAY_MANIFEST"; then
+              echo "FAIL: Play merged manifest contains banned token: $banned"
+              exit 1
+            fi
+          done
+          echo "OK: Play merged manifest clean of all 7 banned permissions/actions."
+
+          shopt -s nullglob
+          github_apks=(android/app/build/outputs/apk/github/release/*.apk)
+          if [ "${#github_apks[@]}" -eq 0 ]; then
+            echo "FAIL: No GitHub release APKs found."
+            exit 1
+          fi
+          for apk in "${github_apks[@]}"; do
+            "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 -v 4 "$apk" > /dev/null
+            perms="$("$ANDROID_HOME/build-tools/36.0.0/aapt2" dump permissions "$apk")"
+            for banned in \
+              SCHEDULE_EXACT_ALARM \
+              USE_EXACT_ALARM \
+              QUERY_ALL_PACKAGES \
+              SYSTEM_ALERT_WINDOW \
+              RECEIVE_BOOT_COMPLETED; do
+              if echo "$perms" | grep -q "$banned"; then
+                echo "FAIL: $apk contains banned permission: $banned"
+                exit 1
+              fi
+            done
+            echo "OK: $(basename "$apk") passed 16KB zipalign (-P 16) and permission audit."
+          done
+
+          AAB="android/app/build/outputs/bundle/playRelease/app-play-release.aab"
+          test -f "$AAB"
+          BUNDLETOOL_JAR="${RUNNER_TEMP}/bundletool-all-1.17.2.jar"
+          curl -fsSL -o "$BUNDLETOOL_JAR" "https://github.com/google/bundletool/releases/download/1.17.2/bundletool-all-1.17.2.jar"
+
+          aab_manifest="$(java -jar "$BUNDLETOOL_JAR" dump manifest --bundle="$AAB")"
+          for banned in \
+            REQUEST_IGNORE_BATTERY_OPTIMIZATIONS \
+            SCHEDULE_EXACT_ALARM \
+            USE_EXACT_ALARM \
+            QUERY_ALL_PACKAGES \
+            SYSTEM_ALERT_WINDOW; do
+            if echo "$aab_manifest" | grep -q "$banned"; then
+              echo "FAIL: Play .aab manifest contains banned permission: $banned"
+              exit 1
+            fi
+          done
+          echo "OK: Play .aab manifest clean of all banned permissions."
+
+          aab_config="$(java -jar "$BUNDLETOOL_JAR" dump config --bundle="$AAB")"
+          if ! echo "$aab_config" | grep -q "PAGE_ALIGNMENT_16K"; then
+            echo "FAIL: Play .aab bundle config missing PAGE_ALIGNMENT_16K"
+            echo "$aab_config"
+            exit 1
+          fi
+          if echo "$aab_config" | grep -q "PAGE_ALIGNMENT_4K"; then
+            echo "FAIL: Play .aab bundle config unexpectedly contains PAGE_ALIGNMENT_4K"
+            echo "$aab_config"
+            exit 1
+          fi
+          echo "OK: Play .aab bundle config verified PAGE_ALIGNMENT_16K (and zero PAGE_ALIGNMENT_4K)."
+
+      - name: Generate SHA-256 Checksums
+        run: |
+          set -euo pipefail
+          mkdir -p dist-checksums
+          find android/app/libs android/app/build/outputs/apk android/app/build/outputs/bundle -type f \( -name "*.aar" -o -name "*.apk" -o -name "*.aab" \) -print0 | sort -z | xargs -0 sha256sum > dist-checksums/SHA256SUMS.txt
+          cat dist-checksums/SHA256SUMS.txt
+
+      - name: Upload Build Artifacts (.aar, GitHub APKs, Play .aab, R8 Mappings & SHA256SUMS)
+        uses: actions/upload-artifact@v4
+        with:
+          name: netshaper-android-artifacts
+          path: |
+            android/app/libs/netshaper-core.aar
+            android/app/build/outputs/apk/**/*.apk
+            android/app/build/outputs/bundle/playRelease/*.aab
+            android/app/build/outputs/mapping/*/mapping.txt
+            dist-checksums/SHA256SUMS.txt
