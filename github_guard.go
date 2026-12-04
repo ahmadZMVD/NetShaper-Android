@@ -1,9 +1,8 @@
-package engine
+package main
 
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"math"
 	"math/rand/v2"
 	"net/http"
@@ -17,6 +16,7 @@ import (
 	"time"
 )
 
+// FailureClass distinguishes network-layer slow/dropped lanes from GitHub API throttling and auth errors.
 type FailureClass string
 
 const (
@@ -26,10 +26,13 @@ const (
 	FailureAuthOrStopped FailureClass = "auth_or_stopped"
 )
 
+// FatalBootError represents a permanent, non-retriable gh CLI / Codespace error
+// (e.g., HTTP 404 non-existent codespace or HTTP 401/unauthenticated CLI) that must
+// abort immediately instead of retrying and exhausting the 5-minute GitHub API budget.
 type FatalBootError struct {
 	Code    string
 	Message string
-	Detail  string
+	Stderr  string
 }
 
 func (e *FatalBootError) Error() string {
@@ -39,7 +42,7 @@ func (e *FatalBootError) Error() string {
 	return e.Message
 }
 
-func isVMTransitionText(lower string) bool {
+func isVMTransitionStderr(lower string) bool {
 	for _, tok := range []string{
 		"too many codespaces starting",
 		"http 400",
@@ -53,96 +56,79 @@ func isVMTransitionText(lower string) bool {
 	return false
 }
 
-// IsQuotaRateLimitOrWAF detects genuine WAF/rate-limit/429 signatures (excluding billing-scope 403).
-func IsQuotaRateLimitOrWAF(text string) bool {
-	low := strings.ToLower(text)
-	for _, tok := range []string{
-		"http 429",
-		"429 too many requests",
-		"too many requests",
-		"secondary rate limit",
-		"api rate limit exceeded",
-		"rate limit",
-		"abuse detection",
-		"retry-after",
-		"x-ratelimit-remaining: 0",
-		"x-ratelimit-remaining:0",
-		"waf",
-		"bot detection",
-	} {
-		if strings.Contains(low, tok) {
-			return true
-		}
+// ClassifyPermanentBootError inspects gh/ssh stderr and returns a *FatalBootError ONLY for
+// strictly permanent, non-retriable failures (non-existent codespace HTTP 404, spending limit /
+// suspended codespace, or missing/expired GitHub CLI authentication/scope). Transient network
+// timeouts, HTTP 429/WAF rate limits, HTTP 400 concurrent VM starts, and HTTP 5xx relay errors
+// ALWAYS return nil so normal retry/backoff applies.
+func ClassifyPermanentBootError(stderrTail string) *FatalBootError {
+	trimmed := strings.TrimSpace(stderrTail)
+	if trimmed == "" {
+		return nil
 	}
-	return false
-}
-
-// IsQuotaBillingScope403 isolates missing billing-scope HTTP 403/404 without WAF throttling.
-func IsQuotaBillingScope403(text string) bool {
-	if IsQuotaRateLimitOrWAF(text) {
-		return false
-	}
-	low := strings.ToLower(text)
-	for _, tok := range []string{"http 403", "403", "forbidden", "resource not accessible", "scope", "must have admin", "http 404"} {
-		if strings.Contains(low, tok) {
-			return true
-		}
-	}
-	return false
-}
-
-// ClassifyPermanentBootError returns *FatalBootError ONLY for non-retriable permanent failures.
-func ClassifyPermanentBootError(detail string) *FatalBootError {
-	trimmed := strings.TrimSpace(detail)
-	if trimmed == "" || IsQuotaRateLimitOrWAF(trimmed) {
+	if IsQuotaRateLimitOrWAF(trimmed) {
 		return nil
 	}
 	lower := strings.ToLower(trimmed)
-	if isVMTransitionText(lower) {
+	if isVMTransitionStderr(lower) {
 		return nil
 	}
+
 	for _, tok := range []string{
-		"http 404", "404 not found", "codespace not found",
-		"no codespaces found", "no codespaces available", "no such codespace",
+		"http 404",
+		"404 not found",
+		"codespace not found",
+		"no codespaces found",
+		"no codespaces available",
+		"no such codespace",
 	} {
 		if strings.Contains(lower, tok) {
 			return &FatalBootError{
 				Code:    "codespace_not_found",
 				Message: "Codespace not found (404) — check Account tab",
-				Detail:  RedactSecrets(trimmed),
+				Stderr:  trimmed,
 			}
 		}
 	}
+
 	if strings.Contains(lower, "spending limit") {
 		return &FatalBootError{
 			Code:    "spending_limit",
 			Message: "Codespaces spending limit reached — check GitHub billing",
-			Detail:  RedactSecrets(trimmed),
+			Stderr:  trimmed,
 		}
 	}
+
 	if strings.Contains(lower, "codespace is suspended") {
 		return &FatalBootError{
 			Code:    "codespace_suspended",
 			Message: "Codespace is suspended — check GitHub Codespaces",
-			Detail:  RedactSecrets(trimmed),
+			Stderr:  trimmed,
 		}
 	}
+
 	for _, tok := range []string{
-		"http 401", "unauthorized", "bad credentials", "token expired",
-		"authentication failed", "missing required scope", "requires authentication",
+		"http 401",
+		"unauthorized",
+		"gh auth login",
+		"gh auth refresh",
+		"not logged into any github hosts",
+		"authentication failed",
+		"missing required scope",
 		"permission denied (publickey)",
 	} {
 		if strings.Contains(lower, tok) {
 			return &FatalBootError{
 				Code:    "auth_required",
-				Message: "GitHub authentication required — sign in again in Account tab",
-				Detail:  RedactSecrets(trimmed),
+				Message: "GitHub auth required — Re-Auth in Account tab",
+				Stderr:  trimmed,
 			}
 		}
 	}
 	return nil
 }
 
+// GitHubGuardSnapshot captures current sliding-window budget and anti-bot/WAF backoff telemetry.
 type GitHubGuardSnapshot struct {
 	CallsLast5Min       int    `json:"calls_last_5m"`
 	MaxCallsPer5Min     int    `json:"max_calls_5m"`
@@ -161,13 +147,15 @@ type GitHubGuardSnapshot struct {
 	CodespaceWarm       bool   `json:"codespace_warm"`
 }
 
+// codespaceStateCacheEntry is the on-disk JSON schema for persistent warm Codespace VM state.
 type codespaceStateCacheEntry struct {
 	Codespace string    `json:"codespace"`
 	State     string    `json:"state"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
-// CodespaceStateCache stores warm VM state strictly under Android's injected DataDir (zero UserConfigDir).
+// CodespaceStateCache persists the last observed Codespace VM state (e.g. "Available" vs "Shutdown")
+// across NetShaper restarts using atomic temp+rename writes (0o700 dir / 0o600 file).
 type CodespaceStateCache struct {
 	mu        sync.Mutex
 	path      string
@@ -177,13 +165,20 @@ type CodespaceStateCache struct {
 	nowFn     func() time.Time
 }
 
-func NewCodespaceStateCache(codespaceName, dataDir string) *CodespaceStateCache {
-	path := ""
-	if strings.TrimSpace(dataDir) != "" {
-		path = filepath.Join(strings.TrimSpace(dataDir), DefaultCodespaceCacheFileName)
+// DefaultCodespaceStateCachePath returns the default per-user config cache location
+// (<UserConfigDir>/NetShaper/codespace_state_cache.json).
+func DefaultCodespaceStateCachePath() string {
+	dir, err := os.UserConfigDir()
+	if err != nil || strings.TrimSpace(dir) == "" {
+		dir = os.TempDir()
 	}
+	return filepath.Join(dir, "NetShaper", "codespace_state_cache.json")
+}
+
+// NewCodespaceStateCache initializes a persistent cache for codespaceName at path and loads any existing entry.
+func NewCodespaceStateCache(codespaceName, path string) *CodespaceStateCache {
 	c := &CodespaceStateCache{
-		path:      path,
+		path:      strings.TrimSpace(path),
 		codespace: strings.TrimSpace(codespaceName),
 		nowFn:     time.Now,
 	}
@@ -191,6 +186,7 @@ func NewCodespaceStateCache(codespaceName, dataDir string) *CodespaceStateCache 
 	return c
 }
 
+// Load reads the persisted JSON state if present and matching this cache's Codespace name.
 func (c *CodespaceStateCache) Load() error {
 	if c == nil || c.path == "" {
 		return nil
@@ -213,6 +209,7 @@ func (c *CodespaceStateCache) Load() error {
 	return nil
 }
 
+// Get returns the cached Codespace state if it is non-empty and within maxAge.
 func (c *CodespaceStateCache) Get(maxAge time.Duration) (string, bool) {
 	if c == nil || maxAge <= 0 {
 		return "", false
@@ -229,6 +226,17 @@ func (c *CodespaceStateCache) Get(maxAge time.Duration) (string, bool) {
 	return c.state, true
 }
 
+// IsStopped returns true when a fresh cached state explicitly indicates the Codespace VM is Shutdown/Stopped.
+func (c *CodespaceStateCache) IsStopped(maxAge time.Duration) bool {
+	st, ok := c.Get(maxAge)
+	if !ok {
+		return false
+	}
+	low := strings.ToLower(strings.TrimSpace(st))
+	return low == "shutdown" || low == "stopped" || low == "unavailable"
+}
+
+// Set updates the cached Codespace state and atomically persists it to disk when path is configured.
 func (c *CodespaceStateCache) Set(state string) error {
 	if c == nil {
 		return nil
@@ -244,6 +252,7 @@ func (c *CodespaceStateCache) Set(state string) error {
 	}
 	path := c.path
 	c.mu.Unlock()
+
 	if path == "" {
 		return nil
 	}
@@ -267,19 +276,34 @@ var (
 	reRetryAfterText   = regexp.MustCompile(`(?i)(?:retry\s+after|wait\s+at\s+least|try\s+again\s+in)\s+(\d+)\s*(?:s|sec|second)`)
 )
 
-// ParseRetryAfterAt extracts delta-seconds or RFC 9110 HTTP-date Retry-After relative to now.
-func ParseRetryAfterAt(raw string, now time.Time) time.Duration {
-	if strings.TrimSpace(raw) == "" {
+// ParseRetryAfter extracts an explicit Retry-After delay (delta-seconds or RFC 9110 HTTP-date)
+// from GitHub CLI/API stderr text relative to time.Now(). Returns 0 if absent or in the past.
+func ParseRetryAfter(stderrTail string) time.Duration {
+	return ParseRetryAfterAt(stderrTail, time.Now())
+}
+
+// ParseRetryAfterAt extracts an explicit Retry-After delay (delta-seconds or RFC 9110 HTTP-date:
+// http.TimeFormat / RFC1123 / RFC1123Z / RFC850 / ANSIC) relative to now for deterministic clock testing.
+func ParseRetryAfterAt(stderrTail string, now time.Time) time.Duration {
+	if strings.TrimSpace(stderrTail) == "" {
 		return 0
 	}
-	if m := reRetryAfterLine.FindStringSubmatch(raw); len(m) == 2 {
+	if m := reRetryAfterLine.FindStringSubmatch(stderrTail); len(m) == 2 {
 		val := strings.TrimSpace(m[1])
+		// 1. Delta-seconds (e.g. "45" or "120 seconds").
 		if dm := reRetryAfterDigits.FindStringSubmatch(val); len(dm) == 2 {
 			if secs, err := strconv.Atoi(dm[1]); err == nil && secs > 0 {
 				return time.Duration(secs) * time.Second
 			}
 		}
-		layouts := []string{http.TimeFormat, time.RFC1123, time.RFC1123Z, time.RFC850, time.ANSIC}
+		// 2. HTTP-date formats per RFC 9110 §5.6.7.
+		dateLayouts := []string{
+			http.TimeFormat,
+			time.RFC1123,
+			time.RFC1123Z,
+			time.RFC850,
+			time.ANSIC,
+		}
 		cleanVal := strings.Trim(val, `"' `)
 		candidates := []string{cleanVal}
 		if fields := strings.Fields(cleanVal); len(fields) > 4 {
@@ -292,7 +316,7 @@ func ParseRetryAfterAt(raw string, now time.Time) time.Duration {
 			candidates = append(candidates, strings.Join(fields[:4], " "))
 		}
 		for _, cand := range candidates {
-			for _, layout := range layouts {
+			for _, layout := range dateLayouts {
 				if ts, err := time.Parse(layout, cand); err == nil {
 					if d := ts.Sub(now); d > 0 {
 						return d
@@ -302,7 +326,8 @@ func ParseRetryAfterAt(raw string, now time.Time) time.Duration {
 			}
 		}
 	}
-	if m := reRetryAfterText.FindStringSubmatch(raw); len(m) == 2 {
+	// 3. Natural-language fallback ("retry after 30 seconds", "try again in 60s").
+	if m := reRetryAfterText.FindStringSubmatch(stderrTail); len(m) == 2 {
 		if secs, err := strconv.Atoi(m[1]); err == nil && secs > 0 {
 			return time.Duration(secs) * time.Second
 		}
@@ -310,8 +335,9 @@ func ParseRetryAfterAt(raw string, now time.Time) time.Duration {
 	return 0
 }
 
-// GitHubGuard enforces sliding-window GitHub API budgets (6/5m, 24/1h, 2s spacing) purely in memory
-// (0 disk persistence of sliding counters across clean launches) plus WAF 429/400/403 backoff.
+// GitHubGuard enforces sliding-window GitHub CLI invocation budgets, minimum inter-call spacing,
+// HTTP 429/403/WAF secondary rate-limit detection with Retry-After parsing and full-jitter exponential
+// backoff, and persistent warm Codespace state caching (Module 1).
 type GitHubGuard struct {
 	mu             sync.Mutex
 	maxPer5Min     int
@@ -348,6 +374,7 @@ type GitHubGuard struct {
 	sessionStoppedUntilNS atomic.Int64
 }
 
+// NewGitHubGuard constructs a thread-safe API budget & WAF guard from Config.
 func NewGitHubGuard(cfg Config, logger *EventLogger, metrics *MetricsEmitter) *GitHubGuard {
 	max5 := cfg.GitHubMaxCallsPer5Min
 	if max5 < 1 {
@@ -384,8 +411,8 @@ func NewGitHubGuard(cfg Config, logger *EventLogger, metrics *MetricsEmitter) *G
 	}
 	g.loggerPtr.Store(logger)
 	g.metricsPtr.Store(metrics)
-	if strings.TrimSpace(cfg.DataDir) != "" && strings.TrimSpace(cfg.CodespaceName) != "" {
-		cache := NewCodespaceStateCache(cfg.CodespaceName, cfg.DataDir)
+	if strings.TrimSpace(cfg.CodespaceCachePath) != "" {
+		cache := NewCodespaceStateCache(cfg.CodespaceName, cfg.CodespaceCachePath)
 		g.stateCache = cache
 		if st, ok := cache.Get(warmTTL); ok && strings.EqualFold(st, "Available") {
 			g.warmUntil = g.nowFn().Add(warmTTL)
@@ -395,6 +422,8 @@ func NewGitHubGuard(cfg Config, logger *EventLogger, metrics *MetricsEmitter) *G
 	return g
 }
 
+// SetSinks atomically updates the EventLogger and MetricsEmitter used by this shared guard
+// across GUI session lifecycles without replacing the process-lifetime GitHubGuard instance.
 func (g *GitHubGuard) SetSinks(logger *EventLogger, metrics *MetricsEmitter) {
 	if g == nil {
 		return
@@ -403,11 +432,13 @@ func (g *GitHubGuard) SetSinks(logger *EventLogger, metrics *MetricsEmitter) {
 	g.metricsPtr.Store(metrics)
 }
 
+// SetStateCache attaches an explicit persistent CodespaceStateCache (useful for deterministic testing).
 func (g *GitHubGuard) SetStateCache(cache *CodespaceStateCache) {
 	if g == nil {
 		return
 	}
 	g.mu.Lock()
+	defer g.mu.Unlock()
 	g.stateCache = cache
 	if cache != nil {
 		if st, ok := cache.Get(g.warmCacheTTL); ok && strings.EqualFold(st, "Available") {
@@ -415,9 +446,10 @@ func (g *GitHubGuard) SetStateCache(cache *CodespaceStateCache) {
 		}
 	}
 	g.publishSnapshotLocked(g.nowFn())
-	g.mu.Unlock()
 }
 
+// MarkCodespaceState explicitly records an observed Codespace VM state ("Available", "Shutdown", etc.)
+// in both the in-memory warm window and the optional persistent disk cache.
 func (g *GitHubGuard) MarkCodespaceState(state string) {
 	if g == nil {
 		return
@@ -442,6 +474,13 @@ func (g *GitHubGuard) MarkCodespaceState(state string) {
 	}
 }
 
+// MarkSessionStopped explicitly engages the intra-session churn brake when the current session
+// observes a stopped/shutdown Codespace VM (and persists "Shutdown" to disk cache if configured).
+func (g *GitHubGuard) MarkSessionStopped() {
+	g.MarkCodespaceState("Shutdown")
+}
+
+// ClearSessionStopped lifts any active intra-session stopped brake so subsequent tunnel boots may proceed.
 func (g *GitHubGuard) ClearSessionStopped() {
 	if g == nil {
 		return
@@ -453,29 +492,70 @@ func (g *GitHubGuard) ClearSessionStopped() {
 	g.mu.Unlock()
 }
 
-func ClassifyErrorText(text string) FailureClass {
-	lower := strings.ToLower(text)
+// NeedsColdWarmup reports cross-session cold-start awareness: true when the Codespace is not
+// currently warm and the persistent disk cache explicitly recorded a recent Shutdown/Stopped state.
+// Unlike the intra-session churn brake, NeedsColdWarmup NEVER blocks TryAllow on fresh startup.
+func (g *GitHubGuard) NeedsColdWarmup() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := g.nowFn()
+	if now.Before(g.warmUntil) {
+		return false
+	}
+	if g.stateCache != nil && g.stateCache.IsStopped(g.warmCacheTTL) {
+		return true
+	}
+	return false
+}
+
+// ClassifyStderr inspects gh/ssh stderr output to separate GitHub WAF/bot/rate limits,
+// transient Codespace VM transitions (HTTP 400 / concurrent start / shutting down),
+// auth/stopped-codespace errors, and ordinary cellular network/relay failures.
+func ClassifyStderr(stderrTail string) FailureClass {
+	lower := strings.ToLower(stderrTail)
 	if lower == "" {
 		return FailureNetworkLane
 	}
-	for _, tok := range []string{"http 401", "unauthorized", "bad credentials"} {
+	// Permanent auth/scope/404/billing failures (including "HTTP 403: missing required scope")
+	// MUST classify as FailureAuthOrStopped instead of triggering WAF rate-limit cooldowns.
+	if ClassifyPermanentBootError(stderrTail) != nil {
+		return FailureAuthOrStopped
+	}
+	rateLimitTokens := []string{
+		"http 429",
+		"429 too many requests",
+		"too many requests",
+		"secondary rate limit",
+		"api rate limit exceeded",
+		"rate limit",
+		"abuse detection",
+		"http 403",
+		"forbidden",
+		"waf",
+		"bot detection",
+		"retry-after",
+	}
+	for _, tok := range rateLimitTokens {
 		if strings.Contains(lower, tok) {
-			return FailureAuthOrStopped
+			return FailureAPIRateLimit
 		}
 	}
-	if IsQuotaRateLimitOrWAF(lower) {
-		return FailureAPIRateLimit
-	}
-	if IsQuotaBillingScope403(lower) {
-		return FailureAuthOrStopped
-	}
-	if ClassifyPermanentBootError(text) != nil {
-		return FailureAuthOrStopped
-	}
-	if isVMTransitionText(lower) {
+	if isVMTransitionStderr(lower) {
 		return FailureVMTransition
 	}
-	for _, tok := range []string{"codespace is stopped", "codespace not found", "http 404"} {
+	authStoppedTokens := []string{
+		"http 401",
+		"unauthorized",
+		"gh auth login",
+		"authentication failed",
+		"codespace is stopped",
+		"codespace not found",
+		"http 404",
+	}
+	for _, tok := range authStoppedTokens {
 		if strings.Contains(lower, tok) {
 			return FailureAuthOrStopped
 		}
@@ -509,7 +589,10 @@ func (g *GitHubGuard) countRecentLocked(now time.Time, window time.Duration) (in
 	return cnt, earliest
 }
 
-func (g *GitHubGuard) TryAllow(reason string) (bool, time.Duration, string) {
+// TryAllow checks whether a gh invocation may proceed immediately without blocking.
+// Enforces intra-session stopped brake, WAF/rate-limit cooldown, minimum inter-call spacing,
+// and sliding 5-minute / 60-minute budgets. If allowed, consumes one slot atomically.
+func (g *GitHubGuard) TryAllow(reason string) (allowed bool, wait time.Duration, blockReason string) {
 	if g == nil {
 		return true, 0, ""
 	}
@@ -517,7 +600,9 @@ func (g *GitHubGuard) TryAllow(reason string) (bool, time.Duration, string) {
 	defer g.mu.Unlock()
 
 	now := g.nowFn()
-	defer func() { g.publishSnapshotLocked(now) }()
+	defer func() {
+		g.publishSnapshotLocked(now)
+	}()
 	g.pruneLocked(now)
 
 	if g.sessionStopped {
@@ -529,6 +614,7 @@ func (g *GitHubGuard) TryAllow(reason string) (bool, time.Duration, string) {
 			return false, g.rateLimitBase, "codespace_cached_stopped"
 		}
 	}
+
 	if now.Before(g.cooldownUntil) {
 		g.totalThrottled++
 		why := g.cooldownReason
@@ -537,6 +623,8 @@ func (g *GitHubGuard) TryAllow(reason string) (bool, time.Duration, string) {
 		}
 		return false, g.cooldownUntil.Sub(now), why
 	}
+
+	// v6.3 WAF / anti-bot burst protection: enforce minimum inter-call spacing between consecutive gh calls.
 	if g.minCallSpacing > 0 && !g.lastCallAt.IsZero() {
 		nextAllowed := g.lastCallAt.Add(g.minCallSpacing)
 		if now.Before(nextAllowed) {
@@ -544,6 +632,7 @@ func (g *GitHubGuard) TryAllow(reason string) (bool, time.Duration, string) {
 			return false, nextAllowed.Sub(now), "min_call_spacing"
 		}
 	}
+
 	c5, earliest5 := g.countRecentLocked(now, 5*time.Minute)
 	if c5 >= g.maxPer5Min {
 		g.totalThrottled++
@@ -553,6 +642,7 @@ func (g *GitHubGuard) TryAllow(reason string) (bool, time.Duration, string) {
 		}
 		return false, w, "budget_5m_exhausted"
 	}
+
 	c60, earliest60 := g.countRecentLocked(now, time.Hour)
 	if c60 >= g.maxPerHour {
 		g.totalThrottled++
@@ -567,25 +657,33 @@ func (g *GitHubGuard) TryAllow(reason string) (bool, time.Duration, string) {
 	g.lastCallAt = now
 	g.totalAllowed++
 	snap := g.snapshotLocked(now)
+
 	if m := g.metricsPtr.Load(); m != nil {
 		m.Emit("api_guard", map[string]any{
 			"action":          "allowed",
 			"reason":          reason,
 			"calls_last_5m":   snap.CallsLast5Min,
 			"calls_last_hour": snap.CallsLastHour,
+			"codespace_warm":  snap.CodespaceWarm,
 		})
 	}
 	return true, 0, ""
 }
 
-func (g *GitHubGuard) CanAllowNonConsuming() (bool, string) {
+// CanAllowNonConsuming performs a read-only check of whether a gh invocation would be permitted right now
+// WITHOUT consuming a budget slot or incrementing throttle counters. Used by CheckSlowLaneEviction so a
+// working-but-slow fallback worker is NEVER torn down into DEAD while GitHubGuard is cooling down or
+// budget-exhausted (preventing single-point-of-failure 0-healthy-worker outages during WAF/429 lockouts).
+func (g *GitHubGuard) CanAllowNonConsuming() (allowed bool, blockReason string) {
 	if g == nil {
 		return true, ""
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+
 	now := g.nowFn()
 	g.pruneLocked(now)
+
 	if g.sessionStopped {
 		if !g.sessionStoppedUntil.IsZero() && !now.Before(g.sessionStoppedUntil) {
 			g.sessionStopped = false
@@ -613,6 +711,7 @@ func (g *GitHubGuard) CanAllowNonConsuming() (bool, string) {
 	return true, ""
 }
 
+// Allow blocks until the GitHub API budget, spacing, & cooldown permit one `gh` invocation or ctx cancels.
 func (g *GitHubGuard) Allow(ctx context.Context, reason string) error {
 	if g == nil {
 		return ctx.Err()
@@ -633,8 +732,18 @@ func (g *GitHubGuard) Allow(ctx context.Context, reason string) error {
 				"wait_ms":         wait.Milliseconds(),
 				"calls_last_5m":   snap.CallsLast5Min,
 				"calls_last_hour": snap.CallsLastHour,
+				"rate_limit_hits": snap.RateLimitHits,
 			})
 		}
+		if m := g.metricsPtr.Load(); m != nil {
+			m.Emit("api_guard", map[string]any{
+				"action":       "throttled",
+				"reason":       reason,
+				"block_reason": blockReason,
+				"wait_ms":      wait.Milliseconds(),
+			})
+		}
+
 		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
@@ -645,75 +754,10 @@ func (g *GitHubGuard) Allow(ctx context.Context, reason string) error {
 	}
 }
 
-// ResetCooldown clears active WAF/rate-limit cooldown and streak while strictly preserving
-// the sliding-window call timestamps (6/5m and 24/1h budgets).
-func (g *GitHubGuard) ResetCooldown() {
-	if g == nil {
-		return
-	}
-	g.mu.Lock()
-	g.cooldownUntil = time.Time{}
-	g.cooldownReason = ""
-	g.rateLimitStreak = 0
-	g.publishSnapshotLocked(g.nowFn())
-	g.mu.Unlock()
-}
-
-// RecordHTTPResponse ingests a live GitHub REST HTTP status, headers, and body snippet into GitHubGuard.
-func (g *GitHubGuard) RecordHTTPResponse(statusCode int, hdr http.Header, body string) (FailureClass, time.Duration) {
-	if statusCode >= 200 && statusCode < 300 {
-		g.RecordSuccess()
-		return FailureNetworkLane, 0
-	}
-	if statusCode == http.StatusUnauthorized {
-		if g != nil {
-			g.mu.Lock()
-			now := g.nowFn()
-			g.authOrStoppedHits++
-			g.warmUntil = time.Time{}
-			g.publishSnapshotLocked(now)
-			g.mu.Unlock()
-		}
-		return FailureAuthOrStopped, 0
-	}
-	hasWAFHeader := hdr != nil && (strings.TrimSpace(hdr.Get("Retry-After")) != "" || strings.TrimSpace(hdr.Get("X-RateLimit-Remaining")) == "0")
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "HTTP %d: %s", statusCode, strings.TrimSpace(body))
-	if hdr != nil {
-		if ra := strings.TrimSpace(hdr.Get("Retry-After")); ra != "" {
-			fmt.Fprintf(&sb, "\nRetry-After: %s", ra)
-		}
-		if rem := strings.TrimSpace(hdr.Get("X-RateLimit-Remaining")); rem == "0" {
-			fmt.Fprintf(&sb, "\nX-RateLimit-Remaining: 0")
-			if resetStr := strings.TrimSpace(hdr.Get("X-RateLimit-Reset")); resetStr != "" {
-				if unixSec, err := strconv.ParseInt(resetStr, 10, 64); err == nil {
-					now := time.Now()
-					if g != nil && g.nowFn != nil {
-						now = g.nowFn()
-					}
-					if d := time.Unix(unixSec, 0).Sub(now); d > 0 {
-						fmt.Fprintf(&sb, "\nRetry-After: %d", int(d.Seconds())+1)
-					}
-				}
-			}
-		}
-	}
-	if (statusCode == http.StatusInternalServerError ||
-		statusCode == http.StatusBadGateway ||
-		statusCode == http.StatusServiceUnavailable ||
-		statusCode == http.StatusGatewayTimeout) &&
-		!hasWAFHeader && !IsQuotaRateLimitOrWAF(sb.String()) {
-		return FailureNetworkLane, 0
-	}
-	if (statusCode == http.StatusForbidden || statusCode == http.StatusNotFound) &&
-		!hasWAFHeader && IsQuotaBillingScope403(sb.String()) {
-		return g.RecordFailure(sb.String())
-	}
-	return g.RecordFailure(sb.String())
-}
-
-func (g *GitHubGuard) RecordFailure(detail string) (FailureClass, time.Duration) {
-	cls := ClassifyErrorText(detail)
+// RecordFailure classifies a failed gh invocation and applies Retry-After + full-jitter exponential backoff
+// on HTTP 429/403 WAF/rate-limit signatures.
+func (g *GitHubGuard) RecordFailure(stderrTail string) (FailureClass, time.Duration) {
+	cls := ClassifyStderr(stderrTail)
 	if g == nil {
 		return cls, 0
 	}
@@ -722,7 +766,7 @@ func (g *GitHubGuard) RecordFailure(detail string) (FailureClass, time.Duration)
 
 	now := g.nowFn()
 	var cooldown time.Duration
-	retryAfter := ParseRetryAfterAt(detail, now)
+	retryAfter := ParseRetryAfterAt(stderrTail, now)
 
 	switch cls {
 	case FailureAPIRateLimit:
@@ -736,7 +780,10 @@ func (g *GitHubGuard) RecordFailure(detail string) (FailureClass, time.Duration)
 		if raw > float64(g.rateLimitMax) {
 			raw = float64(g.rateLimitMax)
 		}
-		cooldown = time.Duration(raw * (0.5 + 0.5*g.randFloat64Locked()))
+		// Full jitter in [0.5 * raw, raw] to break synchronized retry storms.
+		u := g.randFloat64Locked()
+		cooldown = time.Duration(raw * (0.5 + 0.5*u))
+		// Honor server-supplied Retry-After header when larger than computed backoff (capped at rateLimitMax).
 		if retryAfter > cooldown {
 			cooldown = retryAfter
 			if g.rateLimitMax > 0 && cooldown > g.rateLimitMax {
@@ -749,7 +796,7 @@ func (g *GitHubGuard) RecordFailure(detail string) (FailureClass, time.Duration)
 		}
 	case FailureVMTransition:
 		g.vmTransitionHits++
-		g.warmUntil = time.Time{}
+		g.warmUntil = time.Time{} // VM is starting/shutting down; not yet confirmed Available
 		minB := 10 * time.Second
 		maxB := 20 * time.Second
 		if g.rateLimitBase > 0 && g.rateLimitBase < minB {
@@ -762,23 +809,27 @@ func (g *GitHubGuard) RecordFailure(detail string) (FailureClass, time.Duration)
 				minB = maxB
 			}
 		}
-		cooldown = minB + time.Duration(float64(maxB-minB)*g.randFloat64Locked())
+		u := g.randFloat64Locked()
+		cooldown = minB + time.Duration(float64(maxB-minB)*u)
 		if until := now.Add(cooldown); until.After(g.cooldownUntil) {
 			g.cooldownUntil = until
 			g.cooldownReason = "vm_transition_cooldown"
 		}
 	case FailureAuthOrStopped:
 		g.authOrStoppedHits++
-		g.warmUntil = time.Time{}
-		low := strings.ToLower(detail)
-		if strings.Contains(low, "stopped") || strings.Contains(low, "shutdown") {
+		g.warmUntil = time.Time{} // Codespace is stopped or auth invalid; invalidate warm cache
+		lowTail := strings.ToLower(stderrTail)
+		if strings.Contains(lowTail, "stopped") || strings.Contains(lowTail, "shutdown") {
 			g.sessionStopped = true
 			g.sessionStoppedUntil = now.Add(g.warmCacheTTL)
 			if g.stateCache != nil {
 				_ = g.stateCache.Set("Shutdown")
 			}
 		}
-		if ClassifyPermanentBootError(detail) != nil {
+		if ClassifyPermanentBootError(stderrTail) != nil {
+			// Permanent HTTP 404/401 errors abort immediately in Supervisor/TunnelPool;
+			// do not engage a synthetic 15s rate-limit cooldown so fixing the Codespace name
+			// or re-authenticating can retry right away (2s min_call_spacing still applies).
 			g.publishSnapshotLocked(now)
 			return cls, 0
 		}
@@ -788,6 +839,7 @@ func (g *GitHubGuard) RecordFailure(detail string) (FailureClass, time.Duration)
 			g.cooldownReason = "api_rate_limit_cooldown"
 		}
 	default:
+		// Ordinary cellular drop or slow 5-tuple lane: do NOT penalize API rate-limit streak.
 		return cls, 0
 	}
 
@@ -801,10 +853,22 @@ func (g *GitHubGuard) RecordFailure(detail string) (FailureClass, time.Duration)
 			"vm_transition_hits": g.vmTransitionHits,
 		})
 	}
+	if m := g.metricsPtr.Load(); m != nil {
+		m.Emit("api_guard", map[string]any{
+			"action":             "backoff",
+			"failure_class":      string(cls),
+			"cooldown_ms":        cooldown.Milliseconds(),
+			"retry_after_ms":     retryAfter.Milliseconds(),
+			"rate_limit_streak":  g.rateLimitStreak,
+			"vm_transition_hits": g.vmTransitionHits,
+		})
+	}
 	g.publishSnapshotLocked(now)
 	return cls, cooldown
 }
 
+// RecordSuccess clears any active API rate-limit streak or intra-session stopped brake
+// and marks the Codespace VM warm ("Available").
 func (g *GitHubGuard) RecordSuccess() {
 	if g == nil {
 		return
@@ -821,6 +885,25 @@ func (g *GitHubGuard) RecordSuccess() {
 	if cache != nil {
 		_ = cache.Set("Available")
 	}
+}
+
+// IsCodespaceWarm reports whether a recent successful SSH boot (or fresh persistent cache)
+// proved the Codespace VM is running.
+func (g *GitHubGuard) IsCodespaceWarm() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.nowFn().Before(g.warmUntil) {
+		return true
+	}
+	if g.stateCache != nil {
+		if st, ok := g.stateCache.Get(g.warmCacheTTL); ok && strings.EqualFold(st, "Available") {
+			return true
+		}
+	}
+	return false
 }
 
 func (g *GitHubGuard) randFloat64Locked() float64 {
@@ -887,12 +970,16 @@ func (g *GitHubGuard) snapshotLocked(now time.Time) GitHubGuardSnapshot {
 	}
 }
 
+// publishSnapshotLocked stores an immutable GitHubGuardSnapshot for wait-free UI observation.
+// Caller must hold g.mu.
 func (g *GitHubGuard) publishSnapshotLocked(now time.Time) {
 	snap := g.snapshotLocked(now)
 	g.publishedSnap.Store(&snap)
+
 	timesCopy := make([]time.Time, len(g.callTimes))
 	copy(timesCopy, g.callTimes)
 	g.publishedTimes.Store(&timesCopy)
+
 	if !g.cooldownUntil.IsZero() && g.cooldownUntil.After(now) {
 		g.cooldownUntilNS.Store(g.cooldownUntil.UnixNano())
 		r := g.cooldownReason
@@ -911,7 +998,7 @@ func (g *GitHubGuard) publishSnapshotLocked(now time.Time) {
 	}
 }
 
-// CachedSnapshot returns a wait-free live GitHubGuardSnapshot with 0 mutex acquisitions.
+// CachedSnapshot returns a wait-free copy of the latest published GitHubGuardSnapshot with 0 mutex acquisitions.
 func (g *GitHubGuard) CachedSnapshot() GitHubGuardSnapshot {
 	if g == nil {
 		return GitHubGuardSnapshot{}
@@ -924,13 +1011,17 @@ func (g *GitHubGuard) CachedSnapshot() GitHubGuardSnapshot {
 	if g.nowFn != nil {
 		now = g.nowFn()
 	}
+
+	// Wait-free sliding-window recalculation so 5m/1h call counts and budget unlock countdowns
+	// stay live every second even while no mutating GitHubGuard calls occur.
 	var budgetWaitMS int64
 	var budgetReason string
 	if timesPtr := g.publishedTimes.Load(); timesPtr != nil {
 		times := *timesPtr
 		cutoff5 := now.Add(-5 * time.Minute)
 		cutoff60 := now.Add(-time.Hour)
-		c5, c60 := 0, 0
+		c5 := 0
+		c60 := 0
 		var earliest5, earliest60 time.Time
 		for _, ts := range times {
 			if ts.After(cutoff60) {
@@ -962,6 +1053,7 @@ func (g *GitHubGuard) CachedSnapshot() GitHubGuardSnapshot {
 		}
 	}
 	snap.BudgetWaitMS = budgetWaitMS
+
 	var cooldownMS int64
 	var throttleReason string
 	if untilNS := g.cooldownUntilNS.Load(); untilNS > 0 {
@@ -975,6 +1067,7 @@ func (g *GitHubGuard) CachedSnapshot() GitHubGuardSnapshot {
 		}
 	}
 	snap.CooldownRemainingMS = cooldownMS
+
 	throttleWaitMS := cooldownMS
 	if budgetWaitMS > throttleWaitMS {
 		throttleWaitMS = budgetWaitMS
@@ -991,6 +1084,7 @@ func (g *GitHubGuard) CachedSnapshot() GitHubGuardSnapshot {
 	return snap
 }
 
+// Snapshot returns a thread-safe copy of the guard's sliding-window and backoff metrics.
 func (g *GitHubGuard) Snapshot() GitHubGuardSnapshot {
 	if g == nil {
 		return GitHubGuardSnapshot{}

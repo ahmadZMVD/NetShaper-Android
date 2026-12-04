@@ -1,21 +1,17 @@
-package engine
+package main
 
 import (
 	"context"
 	"errors"
 	"fmt"
 	"math"
-	"net"
-	"strings"
+	"os/exec"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
-// ErrBootAbortedForHandover is returned by BootAndQualify when a network handover or
-// offline pause cancels an in-flight dial/handshake/probe so superviseWorker resets cleanly.
-var ErrBootAbortedForHandover = errors.New("boot aborted for network handover or offline pause")
-
+// TunnelState enumerates the lifecycle states of an individual upstream tunnel worker in the v6 pool.
 type TunnelState string
 
 const (
@@ -23,14 +19,17 @@ const (
 	TunnelHealthy  TunnelState = "HEALTHY"
 	TunnelDegraded TunnelState = "DEGRADED"
 	TunnelDraining TunnelState = "DRAINING"
-	TunnelParked   TunnelState = "PARKED" // IDLE_DEEP mobile power-saving state (distinct from DEAD/DEGRADED)
 	TunnelDead     TunnelState = "DEAD"
 )
 
+// TunnelSnapshot summarizes per-worker health, EWMA latency/jitter, baseline-normalized rho, active streams, and WAN endpoint.
 type TunnelSnapshot struct {
 	ID               string      `json:"id"`
+	Port             uint16      `json:"port"`
+	Addr             string      `json:"addr"`
 	State            TunnelState `json:"state"`
 	SlowLaneDegraded bool        `json:"slow_lane_degraded"`
+	PID              int64       `json:"pid"`
 	WANRemote        string      `json:"wan_remote"`
 	PMTU576Active    bool        `json:"pmtu576_active"`
 	ActiveStreams    int64       `json:"active_streams"`
@@ -44,48 +43,36 @@ type TunnelSnapshot struct {
 	BootRetries      int         `json:"boot_retries"`
 	Restarts         int64       `json:"restarts"`
 	LastBootMS       int64       `json:"last_boot_ms"`
-	Badge            string      `json:"badge,omitempty"`
 }
 
-// TunnelInstance owns one in-process multiplexed SSH WorkerSession (zero subprocesses).
+// TunnelInstance owns one `gh codespace ssh -D 127.0.0.1:<port>` worker with independent JobObject,
+// EcoQoS/priority tuning, per-tunnel concurrency semaphore, EWMA RTT/jitter + live stream outcome tracking,
+// chronic slow-lane eviction signaling, and graceful drain.
 type TunnelInstance struct {
-	id        string
-	cfg       Config
-	transport WorkerTransport
-	probeFn   func(ctx context.Context, sess WorkerSession, target string, timeout time.Duration) (time.Duration, error)
-	microFn   func(ctx context.Context, sess WorkerSession, target string, timeout time.Duration) (time.Duration, error)
-	sampleDel time.Duration
-	retryDel  time.Duration
+	id   string
+	port uint16
+	addr string
+	cfg  Config
+	deps SupervisorDeps
 
 	logger  *EventLogger
 	metrics *MetricsEmitter
 	guard   *GitHubGuard
 
-	maxStreams         int
-	activeStreams      atomic.Int64
-	totalRouted        atomic.Uint64
-	dialFailures       atomic.Uint64
-	restarts           atomic.Int64
-	lastWANBytes       atomic.Int64
-	lastDownWANBytesNS atomic.Int64
-	totalWANBytes      atomic.Uint64
-	healthySinceNano   atomic.Int64
-	ewmaRTTBits        atomic.Uint64
-	ewmaJitterBits     atomic.Uint64
-	lastRTTBits        atomic.Uint64
-	prevProbeRTTBits   atomic.Uint64
-	lastProbeRTTBits   atomic.Uint64
-	everProbed         atomic.Bool
-	streamErrRateBit   atomic.Uint64
-	streamErrUpdatedNS atomic.Int64
-	slowLaneDegraded   atomic.Bool
-	evictionTriggered  atomic.Bool
-	evictDeferLogged   atomic.Bool
-	softDrainLogged    atomic.Bool
-	vmReached          atomic.Bool
-
-	nowFn             func() time.Time
-	underlayBlockedFn func() bool
+	maxStreams       int
+	activeStreams    atomic.Int64
+	totalRouted      atomic.Uint64
+	dialFailures     atomic.Uint64
+	restarts         atomic.Int64
+	lastWANBytes     atomic.Int64 // UnixNano
+	ewmaRTTBits      atomic.Uint64
+	ewmaJitterBits   atomic.Uint64
+	lastRTTBits      atomic.Uint64
+	streamErrRateBit  atomic.Uint64
+	slowLaneDegraded  atomic.Bool
+	evictionTriggered atomic.Bool
+	evictDeferLogged  atomic.Bool
+	vmReached         atomic.Bool
 
 	stateMu       sync.RWMutex
 	state         TunnelState
@@ -96,24 +83,22 @@ type TunnelInstance struct {
 	slowLaneSince time.Time
 	onVMReached   func()
 
-	sessMu  sync.RWMutex
-	session WorkerSession
-
-	bootCancelMu      sync.Mutex
-	activeBootCancel  context.CancelFunc
-	bootAbortReason   string
-	managedByPool     atomic.Bool
-	lastBootElapsedMS atomic.Int64
-
 	evictCh chan string
+
+	childMu    sync.Mutex
+	job        ProcessJob
+	cmd        *exec.Cmd
+	ring       *StderrRingBuffer
+	waitDoneCh chan struct{}
+	pid        atomic.Int64
 }
 
+// NewTunnelInstance creates a dedicated upstream tunnel worker bound to cfg.GHHost:port.
 func NewTunnelInstance(
 	id string,
+	port uint16,
 	cfg Config,
-	transport WorkerTransport,
-	probeFn func(context.Context, WorkerSession, string, time.Duration) (time.Duration, error),
-	microFn func(context.Context, WorkerSession, string, time.Duration) (time.Duration, error),
+	deps SupervisorDeps,
 	logger *EventLogger,
 	metrics *MetricsEmitter,
 	guard *GitHubGuard,
@@ -122,53 +107,42 @@ func NewTunnelInstance(
 	if capPer < 1 {
 		capPer = DefaultPerTunnelMaxConns
 	}
-	if probeFn == nil {
-		probeFn = ProbeDirectSSH
-	}
-	if microFn == nil {
-		microFn = ProbeDirectSSHMicroPayload
-	}
 	ti := &TunnelInstance{
 		id:         id,
+		port:       port,
+		addr:       cfg.GHAddrForPort(port),
 		cfg:        cfg,
-		transport:  transport,
-		probeFn:    probeFn,
-		microFn:    microFn,
-		sampleDel:  120 * time.Millisecond,
-		retryDel:   1500 * time.Millisecond,
+		deps:       deps,
 		logger:     logger,
 		metrics:    metrics,
 		guard:      guard,
 		maxStreams: capPer,
 		state:      TunnelStarting,
-		evictCh:    make(chan string, 2),
-		nowFn:      time.Now,
+		evictCh:    make(chan string, 1),
 	}
 	ti.ewmaRTTBits.Store(math.Float64bits(350.0))
 	ti.ewmaJitterBits.Store(math.Float64bits(0.0))
 	ti.lastRTTBits.Store(math.Float64bits(0.0))
-	ti.prevProbeRTTBits.Store(math.Float64bits(0.0))
-	ti.lastProbeRTTBits.Store(math.Float64bits(0.0))
 	ti.streamErrRateBit.Store(math.Float64bits(0.0))
 	return ti
 }
 
-func (t *TunnelInstance) now() time.Time {
-	if t.nowFn != nil {
-		return t.nowFn()
-	}
-	return time.Now()
-}
+func (t *TunnelInstance) ID() string   { return t.id }
+func (t *TunnelInstance) Port() uint16 { return t.port }
+func (t *TunnelInstance) Addr() string { return t.addr }
 
-func (t *TunnelInstance) ID() string { return t.id }
-
+// SetOnVMReached registers an optional callback fired once a real E2E SOCKS5 handshake succeeds
+// through this worker (proving the Codespace VM has woken to Available).
 func (t *TunnelInstance) SetOnVMReached(fn func()) {
 	t.stateMu.Lock()
 	t.onVMReached = fn
 	t.stateMu.Unlock()
 }
 
-func (t *TunnelInstance) HasReachedVM() bool { return t.vmReached.Load() }
+// HasReachedVM reports whether this worker has proven the Codespace VM reachable via SOCKS5.
+func (t *TunnelInstance) HasReachedVM() bool {
+	return t.vmReached.Load()
+}
 
 func (t *TunnelInstance) State() TunnelState {
 	t.stateMu.RLock()
@@ -176,139 +150,52 @@ func (t *TunnelInstance) State() TunnelState {
 	return t.state
 }
 
-func (t *TunnelInstance) setState(next TunnelState) {
-	t.stateMu.Lock()
-	prev := t.state
-	t.state = next
-	if next == TunnelStarting || next == TunnelDead || next == TunnelParked {
-		t.slowLaneSince = time.Time{}
-	}
-	t.stateMu.Unlock()
-	if next == TunnelHealthy && prev != TunnelHealthy {
-		t.healthySinceNano.Store(time.Now().UnixNano())
-	} else if next == TunnelStarting || next == TunnelDead || next == TunnelParked {
-		t.healthySinceNano.Store(0)
-		t.slowLaneDegraded.Store(false)
-		t.ResetEvictionState()
-	}
-	if prev != next && t.metrics != nil {
-		t.metrics.Emit("tunnel", map[string]any{
-			"tunnel_id": t.id,
-			"event":     "state_change",
-			"from":      string(prev),
-			"to":        string(next),
-		})
-	}
+// IsSlowLaneDegraded reports whether this worker has been flagged as trapped in a chronic slow 5-tuple lane.
+func (t *TunnelInstance) IsSlowLaneDegraded() bool {
+	return t.slowLaneDegraded.Load()
 }
 
-func (t *TunnelInstance) Session() WorkerSession {
-	t.sessMu.RLock()
-	s := t.session
-	t.sessMu.RUnlock()
-	return s
-}
-
-func (t *TunnelInstance) setSession(s WorkerSession) {
-	t.sessMu.Lock()
-	old := t.session
-	t.session = s
-	t.sessMu.Unlock()
-	if old != nil && old != s {
-		_ = old.Close()
-	}
-}
-
-// DialTarget opens an RFC 4254 direct-tcpip stream through this worker's active WorkerSession.
-func (t *TunnelInstance) DialTarget(ctx context.Context, host string, port uint16) (net.Conn, error) {
-	s := t.Session()
-	if s == nil {
-		return nil, errors.New("tunnel worker has no active ssh session")
-	}
-	return s.DialTarget(ctx, host, port)
-}
-
-func (t *TunnelInstance) IsSlowLaneDegraded() bool { return t.slowLaneDegraded.Load() }
-
+// SetSlowLaneDegraded marks or clears the chronic slow-lane degradation flag on this worker.
 func (t *TunnelInstance) SetSlowLaneDegraded(degraded bool) {
 	prev := t.slowLaneDegraded.Swap(degraded)
-	if !degraded {
-		t.softDrainLogged.Store(false)
-	}
 	if prev != degraded && t.metrics != nil {
 		t.metrics.Emit("tunnel", map[string]any{
 			"tunnel_id":          t.id,
+			"port":               t.port,
 			"event":              "slow_lane_flag_change",
 			"slow_lane_degraded": degraded,
 		})
 	}
 }
 
-func (t *TunnelInstance) IsEvictionTriggered() bool { return t.evictionTriggered.Load() }
+// IsEvictionTriggered reports whether a destructive slow-lane DrainAndClose reroll has already been signaled.
+func (t *TunnelInstance) IsEvictionTriggered() bool {
+	return t.evictionTriggered.Load()
+}
+
+// MarkEvictionTriggered atomically claims the single destructive eviction signal for this slow-lane episode.
 func (t *TunnelInstance) MarkEvictionTriggered() bool {
 	return t.evictionTriggered.CompareAndSwap(false, true)
 }
+
+// MarkEvictDeferLogged returns true once per slow-lane deferral episode so deferred logs don't spam.
 func (t *TunnelInstance) MarkEvictDeferLogged() bool {
 	return t.evictDeferLogged.CompareAndSwap(false, true)
 }
-func (t *TunnelInstance) MarkSoftDrainLogged() bool {
-	return t.softDrainLogged.CompareAndSwap(false, true)
-}
-func (t *TunnelInstance) ResetSoftDrainLogged() {
-	t.softDrainLogged.Store(false)
-}
+
+// ResetEvictionState clears pending eviction/deferral markers after recovery or worker restart.
 func (t *TunnelInstance) ResetEvictionState() {
 	t.evictionTriggered.Store(false)
 	t.evictDeferLogged.Store(false)
-	t.softDrainLogged.Store(false)
 }
 
-func (t *TunnelInstance) setActiveBootCancel(cancel context.CancelFunc) {
-	t.bootCancelMu.Lock()
-	t.activeBootCancel = cancel
-	t.bootAbortReason = ""
-	t.bootCancelMu.Unlock()
-}
-
-func (t *TunnelInstance) clearActiveBootCancel() string {
-	t.bootCancelMu.Lock()
-	reason := t.bootAbortReason
-	t.activeBootCancel = nil
-	t.bootAbortReason = ""
-	t.bootCancelMu.Unlock()
-	return reason
-}
-
-func (t *TunnelInstance) currentBootAbortReason() string {
-	t.bootCancelMu.Lock()
-	reason := t.bootAbortReason
-	t.bootCancelMu.Unlock()
-	return reason
-}
-
-func (t *TunnelInstance) LastBootElapsedMS() int64 {
-	return t.lastBootElapsedMS.Load()
-}
-
+// TriggerEviction signals this worker's monitor loop to drain active streams and reroll via GitHubGuard.
 func (t *TunnelInstance) TriggerEviction(reason string) bool {
-	var bootCancel context.CancelFunc
-	if reason == "network_handover" || reason == "paused_offline" {
-		t.bootCancelMu.Lock()
-		if t.activeBootCancel != nil {
-			if t.bootAbortReason == "" {
-				t.bootAbortReason = reason
-			}
-			bootCancel = t.activeBootCancel
-		}
-		t.bootCancelMu.Unlock()
-	}
-	if bootCancel != nil {
-		bootCancel()
-	}
 	select {
 	case t.evictCh <- reason:
 		return true
 	default:
-		return bootCancel != nil
+		return false
 	}
 }
 
@@ -322,68 +209,72 @@ func (t *TunnelInstance) drainEvictSignal() {
 	}
 }
 
+// PMTU576Active reports whether this worker's WAN endpoint resolved to a known PMTU=576 relay VIP
+// (20.120.56.11) with PMTU576SafeMode enabled, triggering adaptive 8 KiB copy buffer step-down.
 func (t *TunnelInstance) PMTU576Active() bool {
 	t.stateMu.RLock()
 	defer t.stateMu.RUnlock()
 	return t.pmtu576Active
 }
 
-const (
-	streamErrDecayTauSec = 30.0
-	streamErrDecayFloor  = 0.001
-)
-
-func (t *TunnelInstance) EWMARTTMS() float64    { return math.Float64frombits(t.ewmaRTTBits.Load()) }
-func (t *TunnelInstance) EWMAJitterMS() float64 { return math.Float64frombits(t.ewmaJitterBits.Load()) }
-
-func (t *TunnelInstance) decayedStreamErrRate(raw float64, nowNS int64) float64 {
-	if raw <= 0 {
-		return 0.0
-	}
-	updatedNS := t.streamErrUpdatedNS.Load()
-	if updatedNS <= 0 || nowNS <= updatedNS {
-		if raw < streamErrDecayFloor {
-			return 0.0
-		}
-		return raw
-	}
-	elapsedSec := float64(nowNS-updatedNS) / float64(time.Second)
-	decayed := raw * math.Exp(-elapsedSec/streamErrDecayTauSec)
-	if decayed < streamErrDecayFloor {
-		return 0.0
-	}
-	return decayed
+// SetWANRemote updates the observed WAN remote endpoint and recalculates PMTU576Active.
+func (t *TunnelInstance) SetWANRemote(wan string) {
+	active := t.cfg.PMTU576SafeMode && IsPMTU576RelayIP(wan)
+	t.stateMu.Lock()
+	t.wanRemote = wan
+	t.pmtu576Active = active
+	t.stateMu.Unlock()
 }
 
-// StreamErrorRate returns the continuously time-decayed EWMA stream error rate (tau = 30s).
+func (t *TunnelInstance) setState(next TunnelState) {
+	t.stateMu.Lock()
+	prev := t.state
+	t.state = next
+	if next == TunnelStarting || next == TunnelDead {
+		t.slowLaneSince = time.Time{}
+	}
+	t.stateMu.Unlock()
+	if next == TunnelStarting || next == TunnelDead {
+		t.slowLaneDegraded.Store(false)
+		t.ResetEvictionState()
+	}
+	if prev != next && t.metrics != nil {
+		t.metrics.Emit("tunnel", map[string]any{
+			"tunnel_id": t.id,
+			"port":      t.port,
+			"event":     "state_change",
+			"from":      string(prev),
+			"to":        string(next),
+		})
+	}
+}
+
+// EWMARTTMS returns the smoothed EWMA RTT in milliseconds for weighted routing decisions.
+func (t *TunnelInstance) EWMARTTMS() float64 {
+	return math.Float64frombits(t.ewmaRTTBits.Load())
+}
+
+// EWMAJitterMS returns the smoothed EWMA jitter (consecutive RTT delta) in milliseconds.
+func (t *TunnelInstance) EWMAJitterMS() float64 {
+	return math.Float64frombits(t.ewmaJitterBits.Load())
+}
+
+// StreamErrorRate returns the exponentially smoothed live per-stream error rate in [0, 1].
 func (t *TunnelInstance) StreamErrorRate() float64 {
-	raw := math.Float64frombits(t.streamErrRateBit.Load())
-	return t.decayedStreamErrRate(raw, t.now().UnixNano())
+	return math.Float64frombits(t.streamErrRateBit.Load())
 }
 
+// Rho computes this worker's baseline-normalized relative overhead EWMA_RTT / max(baselineMS, 50ms).
 func (t *TunnelInstance) Rho(baselineMS float64) float64 {
 	return ComputeRelativeOverhead(t.EWMARTTMS(), baselineMS)
 }
 
-// IsRecoveringFromSpike returns true when the last two probe RTT samples show the spike is
-// isolated (prev < strictCeilingMS) or trending downward (last <= prev) (GOLD-BUG-03 / AND-BUG-08).
-func (t *TunnelInstance) IsRecoveringFromSpike(strictCeilingMS float64) bool {
-	if strictCeilingMS <= 0 {
-		strictCeilingMS = float64(DefaultDegradedRTTThreshold.Milliseconds())
-	}
-	prev := math.Float64frombits(t.prevProbeRTTBits.Load())
-	last := math.Float64frombits(t.lastProbeRTTBits.Load())
-	return last > 0 && prev > 0 && (last <= prev || prev < strictCeilingMS)
-}
-
+// RecordRTT updates the EWMA RTT estimator (alpha=0.25) and EWMA jitter estimator (alpha=0.25).
 func (t *TunnelInstance) RecordRTT(d time.Duration) {
 	ms := float64(d.Microseconds()) / 1000.0
 	if ms <= 0 {
 		ms = 1.0
 	}
-	prevProbe := t.lastProbeRTTBits.Swap(math.Float64bits(ms))
-	t.prevProbeRTTBits.Store(prevProbe)
-	t.everProbed.Store(true)
 	prevSample := math.Float64frombits(t.lastRTTBits.Swap(math.Float64bits(ms)))
 	if prevSample > 0 {
 		delta := math.Abs(ms - prevSample)
@@ -409,6 +300,7 @@ func (t *TunnelInstance) RecordRTT(d time.Duration) {
 	}
 }
 
+// SetEWMARTT directly initializes the EWMA RTT (used after fresh boot qualification or deterministic tests).
 func (t *TunnelInstance) SetEWMARTT(d time.Duration) {
 	ms := float64(d.Microseconds()) / 1000.0
 	if ms <= 0 {
@@ -416,60 +308,46 @@ func (t *TunnelInstance) SetEWMARTT(d time.Duration) {
 	}
 	t.ewmaRTTBits.Store(math.Float64bits(ms))
 	t.lastRTTBits.Store(math.Float64bits(ms))
-	t.prevProbeRTTBits.Store(math.Float64bits(ms))
-	t.lastProbeRTTBits.Store(math.Float64bits(ms))
-	t.everProbed.Store(true)
 }
 
+// RecordStreamSuccess updates the live per-stream error rate downward without waiting for the 25s probe tick.
 func (t *TunnelInstance) RecordStreamSuccess() {
-	nowNS := t.now().UnixNano()
 	for {
 		oldBits := t.streamErrRateBit.Load()
 		oldVal := math.Float64frombits(oldBits)
-		decayed := t.decayedStreamErrRate(oldVal, nowNS)
-		nextVal := 0.85 * decayed
-		if nextVal < streamErrDecayFloor {
+		nextVal := 0.85 * oldVal
+		if nextVal < 0.0001 {
 			nextVal = 0.0
 		}
 		if t.streamErrRateBit.CompareAndSwap(oldBits, math.Float64bits(nextVal)) {
-			t.streamErrUpdatedNS.Store(nowNS)
 			break
 		}
 	}
 }
 
+// RecordStreamError updates the live per-stream error rate upward immediately on dial/stream failure.
 func (t *TunnelInstance) RecordStreamError() {
-	nowNS := t.now().UnixNano()
 	for {
 		oldBits := t.streamErrRateBit.Load()
 		oldVal := math.Float64frombits(oldBits)
-		decayed := t.decayedStreamErrRate(oldVal, nowNS)
-		nextVal := 0.85*decayed + 0.15
+		nextVal := 0.85*oldVal + 0.15
 		if nextVal > 1.0 {
 			nextVal = 1.0
 		}
 		if t.streamErrRateBit.CompareAndSwap(oldBits, math.Float64bits(nextVal)) {
-			t.streamErrUpdatedNS.Store(nowNS)
 			break
 		}
 	}
 }
 
-func (t *TunnelInstance) ActiveConns() int64 {
-	return t.activeStreams.Load()
-}
-
-func (t *TunnelInstance) TotalWANBytes() uint64 {
-	return t.totalWANBytes.Load()
-}
-
+// RecordWANBytes records verified downstream WAN activity on this tunnel worker.
 func (t *TunnelInstance) RecordWANBytes(n uint64) {
 	if n > 0 {
-		t.totalWANBytes.Add(n)
 		t.lastWANBytes.Store(time.Now().UnixNano())
 	}
 }
 
+// LastWANBytesAt returns the most recent verified WAN progress timestamp on this worker.
 func (t *TunnelInstance) LastWANBytesAt() time.Time {
 	ns := t.lastWANBytes.Load()
 	if ns == 0 {
@@ -478,66 +356,14 @@ func (t *TunnelInstance) LastWANBytesAt() time.Time {
 	return time.Unix(0, ns)
 }
 
-// NotifyDownstreamWANBytes records verified downstream bytes arriving from the remote peer (wait-free).
-// Local client uploads must NOT call this so uploads can never veto zombie circuit-breaker detection (AND-BUG-13).
-func (t *TunnelInstance) NotifyDownstreamWANBytes(n int64) {
-	if n > 0 {
-		t.lastDownWANBytesNS.Store(t.now().UnixNano())
-	}
+// TryAcquireSlot non-blockingly claims one per-tunnel stream slot up to nominal PerTunnelMaxConns.
+func (t *TunnelInstance) TryAcquireSlot() bool {
+	return t.TryAcquireSlotWithCap(t.maxStreams)
 }
 
-func (t *TunnelInstance) LastDownstreamWANBytesAt() time.Time {
-	ns := t.lastDownWANBytesNS.Load()
-	if ns == 0 {
-		return time.Time{}
-	}
-	return time.Unix(0, ns)
-}
-
-// IsActivelyFlowing returns true (100% lock-free) when this tunnel carries live streams with
-// acceptable error rate and recent bidirectional WAN byte flow (or fresh healthy grace window).
-func (t *TunnelInstance) IsActivelyFlowing(now time.Time, livenessWindow time.Duration, maxErrRate float64) bool {
-	if t.ActiveConns() <= 0 {
-		return false
-	}
-	if maxErrRate <= 0 {
-		maxErrRate = DefaultActiveStreamMaxErrRate
-	}
-	if t.StreamErrorRate() >= maxErrRate {
-		return false
-	}
-	if livenessWindow <= 0 {
-		livenessWindow = DefaultActiveStreamLivenessWindow
-	}
-	last := t.LastWANBytesAt()
-	if !last.IsZero() {
-		d := now.Sub(last)
-		if d >= -time.Minute && d <= livenessWindow {
-			return true
-		}
-	}
-	if hs := t.healthySinceNano.Load(); hs > 0 {
-		d := now.Sub(time.Unix(0, hs))
-		if d >= -time.Minute && d <= livenessWindow {
-			return true
-		}
-	}
-	return false
-}
-
-// IsStreamBlackholed returns true (100% lock-free) ONLY when active streams experience genuine
-// transport/channel errors (StreamErrorRate >= blackholeErrRate). Pure idle-time silence
-// (e.g. idle HTTP/2, SSE keepalive pause) is NEVER a standalone blackhole trigger (AND-BUG-04 / L163).
-func (t *TunnelInstance) IsStreamBlackholed(_ time.Time, _ time.Duration, blackholeErrRate float64) bool {
-	if t.ActiveConns() <= 0 {
-		return false
-	}
-	if blackholeErrRate <= 0 {
-		blackholeErrRate = DefaultBlackholeErrRate
-	}
-	return t.StreamErrorRate() >= blackholeErrRate
-}
-
+// TryAcquireSlotWithCap non-blockingly claims one stream slot if activeStreams < capLimit.
+// Used by TunnelPool.AcquireEndpoint to allow surviving healthy worker(s) to burst up to MaxActiveConns
+// during peer startup/degradation/slow-lane-eviction without artificial no_healthy_tunnel drops.
 func (t *TunnelInstance) TryAcquireSlotWithCap(capLimit int) bool {
 	if capLimit < 1 {
 		return false
@@ -554,6 +380,7 @@ func (t *TunnelInstance) TryAcquireSlotWithCap(capLimit int) bool {
 	}
 }
 
+// ReleaseSlot frees one per-tunnel stream slot.
 func (t *TunnelInstance) ReleaseSlot() {
 	for {
 		cur := t.activeStreams.Load()
@@ -566,31 +393,27 @@ func (t *TunnelInstance) ReleaseSlot() {
 	}
 }
 
-// QualityScore computes the Stage-2 multi-metric composite health score (lower is healthier).
+// QualityScore returns the load-independent baseline-normalized lane quality score (lower is better),
+// combining relative overhead rho_i, normalized jitter, and live per-stream error rate.
 func (t *TunnelInstance) QualityScore(baselineMS float64) float64 {
 	denom := baselineMS
 	if denom < 50.0 {
 		denom = 50.0
 	}
-	rtt := t.EWMARTTMS()
-	if rtt <= 0 {
-		rtt = denom
-	}
-	rho := rtt / denom
-	jitterNorm := t.EWMAJitterMS() / denom
+	rho := t.Rho(denom)
+	jitterRatio := t.EWMAJitterMS() / denom
 	errRate := t.StreamErrorRate()
-	perCap := t.cfg.PerTunnelMaxConns
-	if perCap <= 0 {
-		perCap = DefaultPerTunnelMaxConns
+	score := rho + 0.5*jitterRatio + 2.0*errRate
+	if t.IsSlowLaneDegraded() {
+		score *= 4.0
 	}
-	loadRatio := float64(t.ActiveConns()) / float64(perCap)
-	score := rho + 0.35*jitterNorm + 8.0*errRate + 0.15*loadRatio
-	if t.IsSlowLaneDegraded() || t.State() == TunnelDegraded {
-		score += 4.0
+	if t.State() == TunnelDegraded {
+		score *= 4.0
 	}
 	return score
 }
 
+// RoutingScore computes the Power-of-Two-Choices weighted cost: (active + 1) * (ewmaRTT + 50ms) * penalty.
 func (t *TunnelInstance) RoutingScore() float64 {
 	active := float64(t.activeStreams.Load())
 	if active < 0 {
@@ -600,58 +423,40 @@ func (t *TunnelInstance) RoutingScore() float64 {
 	if rtt < 1.0 {
 		rtt = 1.0
 	}
-	penalty := 1.0 + 8.0*t.StreamErrorRate() + 0.35*(t.EWMAJitterMS()/200.0)
+	errPenalty := 1.0 + 2.0*t.StreamErrorRate()
+	penalty := errPenalty
 	if t.State() == TunnelDegraded || t.IsSlowLaneDegraded() {
 		penalty *= 4.0
 	}
 	return (active + 1.0) * (rtt + 50.0) * penalty
 }
 
-// ResolveTunnelBadge returns the canonical human-facing badge for a tunnel worker
-// ("STARTING", "OFFLINE", "SLOW", "ACTIVE", "BACKUP", "STANDBY", or "SHARED").
-func ResolveTunnelBadge(routingProfile, routingMode string, healthyWorkers int, activeID string, w TunnelSnapshot) string {
-	switch w.State {
-	case TunnelStarting:
-		return "STARTING"
-	case TunnelDead, TunnelDraining, TunnelParked:
-		return "OFFLINE"
-	case TunnelDegraded:
-		return "SLOW"
+// NormalizedRoutingScore computes the v6.3 baseline-normalized load-aware routing cost.
+func (t *TunnelInstance) NormalizedRoutingScore(baselineMS float64) float64 {
+	active := float64(t.activeStreams.Load())
+	if active < 0 {
+		active = 0
 	}
-	if w.SlowLaneDegraded {
-		return "SLOW"
-	}
-	profile := strings.ToLower(strings.TrimSpace(routingProfile))
-	if profile == "sticky" {
-		if activeID != "" {
-			if w.ID == activeID {
-				return "ACTIVE"
-			}
-			if w.ActiveStreams > 0 {
-				return "BACKUP"
-			}
-			return "STANDBY"
-		}
-		if healthyWorkers <= 1 {
-			return "ACTIVE"
-		}
-		if w.ActiveStreams > 0 {
-			return "BACKUP"
-		}
-		return "STANDBY"
-	}
-	if routingMode == "balanced" && healthyWorkers >= 2 {
-		return "SHARED"
-	}
-	if activeID != "" && w.ID == activeID {
-		return "ACTIVE"
-	}
-	if healthyWorkers <= 1 {
-		return "ACTIVE"
-	}
-	return "STANDBY"
+	return (active + 1.0) * t.QualityScore(baselineMS)
 }
 
+// LastStderrTail returns the trailing stderr captured from this worker's gh/ssh child.
+func (t *TunnelInstance) LastStderrTail(maxBytes int) string {
+	t.childMu.Lock()
+	ring := t.ring
+	t.childMu.Unlock()
+	if ring == nil {
+		return ""
+	}
+	return ring.Tail(maxBytes)
+}
+
+// Snapshot returns a point-in-time telemetry view of this worker.
+func (t *TunnelInstance) Snapshot() TunnelSnapshot {
+	return t.SnapshotWithBaseline(t.cfg.UnderlayBaselineMS)
+}
+
+// SnapshotWithBaseline returns a point-in-time telemetry view including baseline-normalized rho.
 func (t *TunnelInstance) SnapshotWithBaseline(baselineMS float64) TunnelSnapshot {
 	t.stateMu.RLock()
 	st := t.state
@@ -660,25 +465,20 @@ func (t *TunnelInstance) SnapshotWithBaseline(baselineMS float64) TunnelSnapshot
 	wan := t.wanRemote
 	pmtu576 := t.pmtu576Active
 	t.stateMu.RUnlock()
-
-	exportedRTT := 0.0
-	exportedRho := 0.0
-	if t.everProbed.Load() && st != TunnelStarting && st != TunnelDead && st != TunnelDraining && st != TunnelParked {
-		exportedRTT = round2(t.EWMARTTMS())
-		exportedRho = round2(t.Rho(baselineMS))
-	}
-
 	return TunnelSnapshot{
 		ID:               t.id,
+		Port:             t.port,
+		Addr:             t.addr,
 		State:            st,
 		SlowLaneDegraded: t.slowLaneDegraded.Load(),
+		PID:              t.pid.Load(),
 		WANRemote:        wan,
 		PMTU576Active:    pmtu576,
 		ActiveStreams:    t.activeStreams.Load(),
 		MaxStreams:       t.maxStreams,
-		EWMARTTMS:        exportedRTT,
+		EWMARTTMS:        round2(t.EWMARTTMS()),
 		EWMAJitterMS:     round2(t.EWMAJitterMS()),
-		RelativeRho:      exportedRho,
+		RelativeRho:      round2(t.Rho(baselineMS)),
 		StreamErrorRate:  round2(t.StreamErrorRate()),
 		TotalRouted:      t.totalRouted.Load(),
 		DialFailures:     t.dialFailures.Load(),
@@ -688,165 +488,153 @@ func (t *TunnelInstance) SnapshotWithBaseline(baselineMS float64) TunnelSnapshot
 	}
 }
 
-// BootAndQualify connects an in-process WorkerSession and executes the Two-Stage 5-Tuple Boot Quality Gate.
+// BootAndQualify boots this worker's gh codespace ssh child (respecting GitHubGuard),
+// tunes EcoQoS/priority across its full process tree, and passes it through the Two-Stage
+// 5-Tuple Fast-Lane Boot Gate before marking it TunnelHealthy.
 func (t *TunnelInstance) BootAndQualify(
 	ctx context.Context,
 	peerMedianFn func(excludeID string) float64,
 	underlayBaselineFn func() float64,
-) (WorkerSession, BootQualityReport, error) {
+) (<-chan ChildExitResult, BootQualityReport, BootProbeMetrics, error) {
 	t.setState(TunnelStarting)
 	t.drainEvictSignal()
+	workerCfg := t.cfg
+	workerCfg.GHPort = t.port
 
 	qualityRetries := 0
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, BootQualityReport{}, err
+			return nil, BootQualityReport{}, BootProbeMetrics{}, err
 		}
-		bootStart := time.Now()
-		effBootTimeout := t.cfg.BootTimeout
-		if effBootTimeout >= 60*time.Second && effBootTimeout < 120*time.Second {
-			effBootTimeout = 120 * time.Second
+		if t.guard != nil {
+			if err := t.guard.Allow(ctx, "tunnel_boot:"+t.id); err != nil {
+				return nil, BootQualityReport{}, BootProbeMetrics{}, err
+			}
 		}
-		attemptCtx, cancelAttempt := context.WithCancel(ctx)
-		t.setActiveBootCancel(cancelAttempt)
 
-		bootCtx, cancelBoot := context.WithTimeout(attemptCtx, effBootTimeout)
-		sess, err := t.transport.Connect(bootCtx, t.id)
-		cancelBoot()
+		bootStart := time.Now()
+		exitCh, err := t.spawnChild(ctx, workerCfg)
 		if err != nil {
-			abortReason := t.clearActiveBootCancel()
-			cancelAttempt()
-			if abortReason != "" && ctx.Err() == nil {
-				if sess != nil {
-					_ = sess.Close()
-				}
-				return nil, BootQualityReport{}, fmt.Errorf("%w: %s", ErrBootAbortedForHandover, abortReason)
+			if t.guard != nil {
+				t.guard.RecordFailure(err.Error())
 			}
-			var fatalErr *FatalBootError
-			if errors.As(err, &fatalErr) {
-				if t.logger != nil {
-					t.logger.Log("FATAL_BOOT_ERROR", map[string]any{
-						"tunnel_id": t.id,
-						"code":      fatalErr.Code,
-						"message":   fatalErr.Message,
-					})
-				}
-				return nil, BootQualityReport{}, fatalErr
+			return nil, BootQualityReport{}, BootProbeMetrics{}, err
+		}
+
+		bootMetrics, earlyExit, probeErr := WaitForTunnelReadyDetailed(
+			ctx,
+			exitCh,
+			t.addr,
+			workerCfg.ProbeTarget,
+			workerCfg.BootTimeout,
+			workerCfg.ProbeTimeout,
+			t.deps.BootPollDelay,
+			t.deps.ProbeFunc,
+		)
+		if probeErr != nil {
+			tail := t.LastStderrTail(2048)
+			if earlyExit != nil && earlyExit.StderrTail != "" {
+				tail = earlyExit.StderrTail
 			}
-			elapsedMS := time.Since(bootStart).Milliseconds()
-			t.lastBootElapsedMS.Store(elapsedMS)
-			if t.logger != nil && ctx.Err() == nil && !t.managedByPool.Load() {
-				t.logger.Log("WORKER_BOOT_FAIL", map[string]any{
-					"tunnel_id":  t.id,
-					"elapsed_ms": elapsedMS,
-					"error":      RedactSecrets(err.Error()),
+			t.TeardownChild()
+			if t.guard != nil && ctx.Err() == nil {
+				t.guard.RecordFailure(tail)
+			}
+			if earlyExit != nil && t.logger != nil {
+				t.logger.Log("WORKER_BOOT_EXIT", map[string]any{
+					"tunnel_id":   t.id,
+					"port":        t.port,
+					"exit_code":   earlyExit.ExitCode,
+					"stderr_tail": tail,
 				})
 			}
-			return nil, BootQualityReport{}, err
-		}
-
-		// Stage 1: Initial E2E direct-tcpip RTT sample(s).
-		rtts := make([]time.Duration, 0, max(1, t.cfg.BootQualitySamples))
-		failures := 0
-		samples := t.cfg.BootQualitySamples
-		if samples < 1 {
-			samples = 1
-		}
-		for i := 0; i < samples; i++ {
-			if i > 0 && t.sampleDel > 0 {
-				tm := time.NewTimer(t.sampleDel)
-				select {
-				case <-attemptCtx.Done():
-					tm.Stop()
-					abortReason := t.clearActiveBootCancel()
-					cancelAttempt()
-					_ = sess.Close()
-					if abortReason != "" && ctx.Err() == nil {
-						return nil, BootQualityReport{}, fmt.Errorf("%w: %s", ErrBootAbortedForHandover, abortReason)
-					}
-					return nil, BootQualityReport{}, ctx.Err()
-				case <-sess.Done():
-					tm.Stop()
-					t.clearActiveBootCancel()
-					cancelAttempt()
-					_ = sess.Close()
-					return nil, BootQualityReport{}, errors.New("session dropped during boot qualification")
-				case <-tm.C:
-				}
-			}
-			rtt, pErr := t.probeFn(attemptCtx, sess, t.cfg.ProbeTarget, t.cfg.ProbeTimeout)
-			if pErr != nil {
-				if abortReason := t.currentBootAbortReason(); abortReason != "" && ctx.Err() == nil {
-					t.clearActiveBootCancel()
-					cancelAttempt()
-					_ = sess.Close()
-					return nil, BootQualityReport{}, fmt.Errorf("%w: %s", ErrBootAbortedForHandover, abortReason)
-				}
-				if t.logger != nil && ctx.Err() == nil {
-					t.logger.Log("WORKER_PROBE_FAIL", map[string]any{
-						"tunnel_id": t.id,
-						"target":    t.cfg.ProbeTarget,
-						"sample":    i + 1,
-						"error":     RedactSecrets(pErr.Error()),
+			if fatalErr := ClassifyPermanentBootError(tail); fatalErr != nil && ctx.Err() == nil {
+				if t.logger != nil {
+					t.logger.Log("FATAL_BOOT_ERROR", map[string]any{
+						"tunnel_id":   t.id,
+						"port":        t.port,
+						"code":        fatalErr.Code,
+						"message":     fatalErr.Message,
+						"stderr_tail": tail,
 					})
 				}
-				failures++
-				break
+				return nil, BootQualityReport{}, BootProbeMetrics{}, fatalErr
 			}
-			if i == 0 {
-				t.vmReached.Store(true)
-				t.stateMu.RLock()
-				cb := t.onVMReached
-				t.stateMu.RUnlock()
-				if cb != nil {
-					cb()
-				}
-			}
-			rtts = append(rtts, rtt)
+			return nil, BootQualityReport{}, BootProbeMetrics{}, probeErr
 		}
 
-		// Stage 2: Micro-payload bidirectional byte transit check.
+		t.vmReached.Store(true)
+		t.stateMu.RLock()
+		vmCB := t.onVMReached
+		t.stateMu.RUnlock()
+		if vmCB != nil {
+			vmCB()
+		}
+
+		ghPID := uint32(t.pid.Load())
+		_ = t.deps.TuneProcessTree(int(ghPID))
+
+		// Stage 1 + Stage 2 Fast-Lane Qualification.
+		rtts := []time.Duration{bootMetrics.InitialRTT}
+		failures := 0
+		if workerCfg.BootQualitySamples > 1 {
+			for i := 1; i < workerCfg.BootQualitySamples; i++ {
+				if d := t.deps.BootQualitySampleDelay; d > 0 {
+					tm := time.NewTimer(d)
+					select {
+					case <-ctx.Done():
+						tm.Stop()
+						t.TeardownChild()
+						return nil, BootQualityReport{}, BootProbeMetrics{}, ctx.Err()
+					case res := <-exitCh:
+						tm.Stop()
+						t.TeardownChild()
+						if t.guard != nil {
+							t.guard.RecordFailure(res.StderrTail)
+						}
+						if fatalErr := ClassifyPermanentBootError(res.StderrTail); fatalErr != nil && ctx.Err() == nil {
+							if t.logger != nil {
+								t.logger.Log("FATAL_BOOT_ERROR", map[string]any{
+									"tunnel_id":   t.id,
+									"port":        t.port,
+									"code":        fatalErr.Code,
+									"message":     fatalErr.Message,
+									"stderr_tail": res.StderrTail,
+								})
+							}
+							return nil, BootQualityReport{}, BootProbeMetrics{}, fatalErr
+						}
+						return nil, BootQualityReport{}, BootProbeMetrics{}, ErrChildExitedDuringBoot
+					case <-tm.C:
+					}
+				}
+				rtt, qErr := t.deps.ProbeFunc(ctx, t.addr, workerCfg.ProbeTarget, workerCfg.ProbeTimeout)
+				if qErr != nil {
+					failures++
+					break
+				}
+				rtts = append(rtts, rtt)
+			}
+		}
+
+		// Stage 2: Micro-payload bidirectional probe (when enabled and Stage 1 had no probe failures).
 		microOK := true
 		var microRTT time.Duration
-		if t.cfg.BootMicroPayloadCheck && failures == 0 && t.cfg.BootQualitySamples > 1 {
-			microTimeout := t.cfg.ProbeTimeout
-			if microTimeout <= 0 {
-				microTimeout = DefaultProbeTimeout
-			}
-			var maxObsRTT time.Duration
-			for _, r := range rtts {
-				if r > maxObsRTT {
-					maxObsRTT = r
-				}
-			}
-			if needed := 2*maxObsRTT + 4*time.Second; needed > microTimeout {
-				if needed > 25*time.Second {
-					needed = 25 * time.Second
-				}
-				microTimeout = needed
+		if workerCfg.BootMicroPayloadCheck && failures == 0 && workerCfg.BootQualitySamples > 1 {
+			mpFn := t.deps.MicroPayloadProbeFunc
+			if mpFn == nil {
+				mpFn = ProbeSOCKS5MicroPayload
 			}
 			var mpErr error
-			microRTT, mpErr = t.microFn(attemptCtx, sess, t.cfg.ProbeTarget, microTimeout)
+			microRTT, mpErr = mpFn(ctx, t.addr, workerCfg.ProbeTarget, workerCfg.ProbeTimeout)
 			if mpErr != nil {
-				if abortReason := t.currentBootAbortReason(); abortReason != "" && ctx.Err() == nil {
-					t.clearActiveBootCancel()
-					cancelAttempt()
-					_ = sess.Close()
-					return nil, BootQualityReport{}, fmt.Errorf("%w: %s", ErrBootAbortedForHandover, abortReason)
-				}
 				microOK = false
-				if t.logger != nil && ctx.Err() == nil {
-					t.logger.Log("WORKER_PROBE_FAIL", map[string]any{
-						"tunnel_id": t.id,
-						"target":    t.cfg.ProbeTarget,
-						"sample":    "micro_payload",
-						"error":     RedactSecrets(mpErr.Error()),
-					})
-				}
 			}
 		}
 
+		// Compute bootDuration AFTER Stage 1+2 qualification probes (fixes v5 pid14300 timing bug).
 		bootDuration := time.Since(bootStart)
+
 		var peerMedian float64
 		if peerMedianFn != nil {
 			peerMedian = peerMedianFn(t.id)
@@ -855,9 +643,9 @@ func (t *TunnelInstance) BootAndQualify(
 		if underlayBaselineFn != nil {
 			underlayRaw = underlayBaselineFn()
 		}
-		qRep := EvaluateFastLaneGateNormalized(t.cfg, bootDuration, rtts, failures, peerMedian, underlayRaw, microOK, microRTT)
-		wan := sess.WANRemote()
-		pmtu576 := sess.PMTU576Active() || (t.cfg.PMTU576SafeMode && IsPMTU576RelayIP(wan))
+		qRep := EvaluateFastLaneGateNormalized(workerCfg, bootDuration, rtts, failures, peerMedian, underlayRaw, microOK, microRTT)
+		wan := t.deps.LookupWANRemote(ghPID)
+		pmtu576 := workerCfg.PMTU576SafeMode && IsPMTU576RelayIP(wan)
 
 		canRetry := true
 		deferReason := ""
@@ -868,120 +656,66 @@ func (t *TunnelInstance) BootAndQualify(
 			}
 		}
 
-		// Generalized Stage-2 Slow-Network Admission: never reject/lock out a working sole tunnel
-		// (0 failures + micro-payload verified + usable <= 6000ms RTT) on bufferbloated 500 KB/s or 500 kbps links,
-		// and extend congested-underlay Attempt-1 admission to Worker #2 when underlay >= ceiling or blocked (AND-BUG-12).
-		soleMaxRTTMS := t.cfg.SoleWorkingMaxRTT.Milliseconds()
-		if soleMaxRTTMS <= 0 {
-			soleMaxRTTMS = DefaultSoleWorkingMaxRTT.Milliseconds()
-		}
-		underlayCeilingMS := float64(t.cfg.SlowLaneUnderlayCeiling.Milliseconds())
-		if underlayCeilingMS <= 0 {
-			underlayCeilingMS = float64(DefaultSlowLaneUnderlayCeiling.Milliseconds())
-		}
-		underlayBlocked := t.underlayBlockedFn != nil && t.underlayBlockedFn()
-		congestedUnderlay := (underlayRaw > 0 && underlayRaw >= underlayCeilingMS) || underlayBlocked
-
-		soleWorkingTunnelAccept := !qRep.Accepted &&
-			(peerMedian == 0 || congestedUnderlay) &&
-			qRep.Failures == 0 &&
-			qRep.MicroPayloadOK &&
-			len(rtts) > 0 &&
-			IsSlowLinkLatencyReason(qRep.Reason) &&
-			qRep.P50MS <= soleMaxRTTMS
-
-		shouldRetryQuality := !qRep.Accepted &&
-			!soleWorkingTunnelAccept &&
-			qualityRetries < t.cfg.BootQualityMaxRetries &&
-			(canRetry || qRep.Failures > 0 || !qRep.MicroPayloadOK || (len(rtts) > 0 && qRep.P50MS > soleMaxRTTMS))
-
-		if shouldRetryQuality {
+		// Never tear down a live working tunnel (Failures==0 && MicroPayloadOK) when GitHubGuard
+		// has no remaining API budget or is in cooldown to boot a replacement.
+		if !qRep.Accepted && qualityRetries < workerCfg.BootQualityMaxRetries && (canRetry || qRep.Failures > 0 || !qRep.MicroPayloadOK) {
 			qualityRetries++
 			if t.logger != nil {
 				t.logger.Log("BOOT_QUALITY_REJECT", map[string]any{
-					"tunnel_id":     t.id,
-					"reason":        qRep.Reason,
-					"p50_ms":        qRep.P50MS,
-					"jitter_ms":     qRep.JitterMS,
-					"relative_rho":  qRep.RelativeRho,
-					"quality_retry": qualityRetries,
-					"wan_remote":    wan,
+					"tunnel_id":        t.id,
+					"port":             t.port,
+					"reason":           qRep.Reason,
+					"boot_duration_ms": qRep.BootDurMS,
+					"p50_ms":           qRep.P50MS,
+					"jitter_ms":        qRep.JitterMS,
+					"peer_median_ms":   qRep.PeerMedianMS,
+					"underlay_raw_ms":  qRep.UnderlayRawMS,
+					"relative_rho":     qRep.RelativeRho,
+					"micro_payload_ok": qRep.MicroPayloadOK,
+					"quality_retry":    qualityRetries,
+					"max_retries":      workerCfg.BootQualityMaxRetries,
+					"gh_wan_remote":    wan,
 				})
 			}
-			_ = sess.Close()
-			tm := time.NewTimer(t.retryDel)
+			t.TeardownChild()
+			_, _ = CleanTargetPorts(t.deps.PortInspector, []uint16{t.port}, 0, DefaultCleanupAllowedImages, t.logger)
+			retryTimer := time.NewTimer(t.deps.BootQualityRetryDelay)
 			select {
-			case <-attemptCtx.Done():
-				tm.Stop()
-				abortReason := t.clearActiveBootCancel()
-				cancelAttempt()
-				if abortReason != "" && ctx.Err() == nil {
-					return nil, BootQualityReport{}, fmt.Errorf("%w: %s", ErrBootAbortedForHandover, abortReason)
-				}
-				return nil, BootQualityReport{}, ctx.Err()
-			case <-tm.C:
+			case <-ctx.Done():
+				retryTimer.Stop()
+				return nil, BootQualityReport{}, BootProbeMetrics{}, ctx.Err()
+			case <-retryTimer.C:
 			}
-			t.clearActiveBootCancel()
-			cancelAttempt()
 			continue
 		}
 
-		abortReason := t.clearActiveBootCancel()
-		cancelAttempt()
-		if abortReason != "" && ctx.Err() == nil {
-			_ = sess.Close()
-			return nil, BootQualityReport{}, fmt.Errorf("%w: %s", ErrBootAbortedForHandover, abortReason)
+		if !qRep.Accepted && t.logger != nil {
+			fields := map[string]any{
+				"tunnel_id":       t.id,
+				"port":            t.port,
+				"reason":          qRep.Reason,
+				"p50_ms":          qRep.P50MS,
+				"underlay_raw_ms": qRep.UnderlayRawMS,
+				"relative_rho":    qRep.RelativeRho,
+				"quality_retries": qualityRetries,
+				"gh_wan_remote":   wan,
+			}
+			if !canRetry {
+				fields["budget_constrained"] = true
+				fields["defer_reason"] = deferReason
+			}
+			t.logger.Log("BOOT_QUALITY_ACCEPTED_BEST_EFFORT", fields)
 		}
 
-		if qRep.Failures > 0 && len(rtts) == 0 {
-			_ = sess.Close()
-			t.lastBootElapsedMS.Store(bootDuration.Milliseconds())
-			return nil, BootQualityReport{}, fmt.Errorf("boot qualification failed: 0/%d probes succeeded (target=%s)", samples, t.cfg.ProbeTarget)
-		}
-		if qRep.Failures > 0 || !qRep.MicroPayloadOK || (len(rtts) > 0 && qRep.P50MS > soleMaxRTTMS) {
-			_ = sess.Close()
-			t.lastBootElapsedMS.Store(bootDuration.Milliseconds())
-			return nil, BootQualityReport{}, fmt.Errorf("boot qualification failed: reason=%s failures=%d micro_ok=%v p50=%dms",
-				qRep.Reason, qRep.Failures, qRep.MicroPayloadOK, qRep.P50MS)
-		}
-
-		if soleWorkingTunnelAccept && t.logger != nil {
-			t.logger.Log("BOOT_QUALITY_SOLE_ACCEPT", map[string]any{
-				"tunnel_id":    t.id,
-				"reason":       qRep.Reason,
-				"p50_ms":       qRep.P50MS,
-				"jitter_ms":    qRep.JitterMS,
-				"relative_rho": qRep.RelativeRho,
-				"wan_remote":   wan,
-			})
-		} else if !qRep.Accepted && t.logger != nil {
-			t.logger.Log("BOOT_QUALITY_ACCEPTED_BEST_EFFORT", map[string]any{
-				"tunnel_id":          t.id,
-				"reason":             qRep.Reason,
-				"p50_ms":             qRep.P50MS,
-				"jitter_ms":          qRep.JitterMS,
-				"relative_rho":       qRep.RelativeRho,
-				"budget_constrained": !canRetry,
-				"defer_reason":       deferReason,
-			})
-		}
-
-		t.setSession(sess)
-		if t.logger != nil {
-			t.logger.Log("WORKER_BOOT_OK", map[string]any{
-				"tunnel_id":  t.id,
-				"p50_ms":     qRep.P50MS,
-				"wan_remote": wan,
-				"pmtu576":    pmtu576,
-			})
+		if t.guard != nil {
+			t.guard.RecordSuccess()
 		}
 		if qRep.P50MS > 0 {
 			t.SetEWMARTT(time.Duration(qRep.P50MS) * time.Millisecond)
-		} else if len(rtts) > 0 {
-			t.SetEWMARTT(rtts[0])
+		} else if bootMetrics.InitialRTT > 0 {
+			t.SetEWMARTT(bootMetrics.InitialRTT)
 		}
 		t.streamErrRateBit.Store(math.Float64bits(0.0))
-		t.streamErrUpdatedNS.Store(0)
 		t.ewmaJitterBits.Store(math.Float64bits(float64(qRep.JitterMS)))
 		t.slowLaneDegraded.Store(false)
 
@@ -997,22 +731,85 @@ func (t *TunnelInstance) BootAndQualify(
 		if t.metrics != nil {
 			t.metrics.Emit("tunnel", map[string]any{
 				"tunnel_id":        t.id,
+				"port":             t.port,
 				"event":            "boot_ready",
 				"boot_ms":          bootDuration.Milliseconds(),
 				"p50_ms":           qRep.P50MS,
 				"jitter_ms":        qRep.JitterMS,
+				"underlay_raw_ms":  qRep.UnderlayRawMS,
 				"relative_rho":     qRep.RelativeRho,
 				"micro_payload_ok": qRep.MicroPayloadOK,
+				"quality_retries":  qualityRetries,
 				"wan_remote":       wan,
 				"pmtu576_active":   pmtu576,
 			})
 		}
-		return sess, qRep, nil
+		return exitCh, qRep, bootMetrics, nil
 	}
 }
 
-// DrainAndClose gracefully drains active streams up to drainTimeout and closes the in-process SSH session.
-func (t *TunnelInstance) DrainAndClose(drainTimeout time.Duration, finalState TunnelState) {
+func (t *TunnelInstance) spawnChild(ctx context.Context, workerCfg Config) (<-chan ChildExitResult, error) {
+	job, err := t.deps.NewJob()
+	if err != nil {
+		return nil, fmt.Errorf("tunnel %s create job: %w", t.id, err)
+	}
+	ring := NewStderrRingBuffer(DefaultStderrRingCap, t.deps.StderrEcho)
+	startTime := time.Now()
+	cmd, err := t.deps.StartChild(ctx, workerCfg, ring)
+	if err != nil {
+		_ = job.Close()
+		return nil, err
+	}
+
+	childPID := int64(0)
+	if cmd.Process != nil {
+		childPID = int64(cmd.Process.Pid)
+		if assignErr := job.Assign(cmd.Process.Pid); assignErr != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			_ = job.Close()
+			return nil, fmt.Errorf("tunnel %s assign pid %d to job: %w", t.id, cmd.Process.Pid, assignErr)
+		}
+		_ = t.deps.TuneChildProcess(cmd.Process.Pid)
+	}
+
+	exitCh := make(chan ChildExitResult, 1)
+	waitDone := make(chan struct{})
+
+	t.childMu.Lock()
+	t.job = job
+	t.cmd = cmd
+	t.ring = ring
+	t.waitDoneCh = waitDone
+	t.childMu.Unlock()
+	t.pid.Store(childPID)
+
+	go func() {
+		defer close(waitDone)
+		waitErr := cmd.Wait()
+		code := 0
+		if waitErr != nil {
+			var exitErr *exec.ExitError
+			if errors.As(waitErr, &exitErr) {
+				code = exitErr.ExitCode()
+			} else {
+				code = -1
+			}
+		}
+		exitCh <- ChildExitResult{
+			ExitCode:   code,
+			Err:        waitErr,
+			StderrTail: ring.Tail(2048),
+			Uptime:     time.Since(startTime),
+		}
+	}()
+
+	return exitCh, nil
+}
+
+// DrainAndClose transitions this worker out of rotation, waits briefly for active streams to drain
+// (up to drainTimeout), and then atomically tears down its JobObject + child process tree.
+func (t *TunnelInstance) DrainAndClose(drainTimeout time.Duration) {
 	t.setState(TunnelDraining)
 	if drainTimeout > 0 {
 		deadline := time.Now().Add(drainTimeout)
@@ -1020,6 +817,32 @@ func (t *TunnelInstance) DrainAndClose(drainTimeout time.Duration, finalState Tu
 			time.Sleep(15 * time.Millisecond)
 		}
 	}
-	t.setSession(nil)
-	t.setState(finalState)
+	t.TeardownChild()
+	t.setState(TunnelDead)
+}
+
+// TeardownChild atomically closes the worker's JobObject and ensures child exit completes.
+func (t *TunnelInstance) TeardownChild() {
+	t.childMu.Lock()
+	job := t.job
+	cmd := t.cmd
+	waitDone := t.waitDoneCh
+	t.job = nil
+	t.cmd = nil
+	t.waitDoneCh = nil
+	t.childMu.Unlock()
+	t.pid.Store(0)
+
+	if job != nil {
+		_ = job.Close()
+	}
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+	if waitDone != nil {
+		select {
+		case <-waitDone:
+		case <-time.After(2 * time.Second):
+		}
+	}
 }

@@ -1,4 +1,4 @@
-package main
+package engine
 
 import (
 	"context"
@@ -6,24 +6,53 @@ import (
 	"io"
 	"net"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 )
 
 const (
 	acceptBackoffMin        = 5 * time.Millisecond
 	acceptBackoffMax        = 100 * time.Millisecond
-	wanVerifiedMinDownBytes = 12 // 2B SOCKS5 greeting + 10B CONNECT reply proves real WAN/sshd bytes
+	wanVerifiedMinDownBytes = 1 // direct-tcpip carries pure payload (SOCKS5 header already terminated locally)
 )
 
 type closeWriter interface {
 	CloseWrite() error
 }
 
-// deadlineConn manages lock-free-fast-path sliding idle deadlines with idle/2 re-arm hysteresis,
-// progress-resetting half-close drain watchdogs, v6.3 streaming-idle promotion for established
-// SSE/WebChannel/HTTP2 streams (>128B down), and pressure-aware idle reaping.
+type downstreamWANNotifier interface {
+	NotifyDownstreamWANBytes(tunnelID string, n uint64)
+}
+
+func isRemoteDestinationOpenErr(err error) bool {
+	var oce *ssh.OpenChannelError
+	if errors.As(err, &oce) {
+		return oce.Reason == ssh.ConnectionFailed ||
+			oce.Reason == ssh.Prohibited ||
+			oce.Reason == ssh.UnknownChannelType
+	}
+	return false
+}
+
+func remoteDestinationOpenSOCKS5Rep(err error) byte {
+	var oce *ssh.OpenChannelError
+	if errors.As(err, &oce) {
+		switch oce.Reason {
+		case ssh.ConnectionFailed:
+			return 0x05 // RFC 1928: Connection refused
+		case ssh.Prohibited:
+			return 0x02 // RFC 1928: Connection not allowed by ruleset
+		case ssh.UnknownChannelType:
+			return 0x04 // RFC 1928: Host unreachable
+		}
+	}
+	return 0x05
+}
+
 type deadlineConn struct {
 	net.Conn
 	idleTimeout       time.Duration
@@ -63,9 +92,6 @@ func (d *deadlineConn) minRemainingNS(t time.Duration) int64 {
 	return int64(t / 2)
 }
 
-// promoteToStreaming upgrades the connection from normal IdleTimeout to StreamingIdleTimeout
-// and immediately extends the live OS socket read deadline so blocked Read() calls (e.g. localDC
-// awaiting the next HTTP/2 or SSE client frame) are not prematurely reaped at the stale 60s deadline.
 func (d *deadlineConn) promoteToStreaming() {
 	if !d.established.CompareAndSwap(false, true) {
 		return
@@ -85,9 +111,6 @@ func (d *deadlineConn) promoteToStreaming() {
 	}
 }
 
-// refreshReadDeadline keeps an active unidirectional stream's opposite-direction blocked Read()
-// alive via the existing t/2 hysteresis fast path (0 locks / 0 syscalls on hot reads) without
-// overriding an active half-close drain watchdog or pressure reap.
 func (d *deadlineConn) refreshReadDeadline(now time.Time) {
 	if d == nil || d.pressureReaped.Load() || d.draining.Load() {
 		return
@@ -109,7 +132,6 @@ func (d *deadlineConn) armReadDeadline(now time.Time) {
 	if cur > nowNS+minRemNS && cur <= nowNS+int64(t)+int64(time.Millisecond) {
 		return
 	}
-
 	d.readMu.Lock()
 	defer d.readMu.Unlock()
 	if d.pressureReaped.Load() {
@@ -143,7 +165,6 @@ func (d *deadlineConn) armWriteDeadline(now time.Time) {
 	if cur > nowNS+hystNS && cur <= nowNS+int64(t)+int64(time.Millisecond) {
 		return
 	}
-
 	d.writeMu.Lock()
 	defer d.writeMu.Unlock()
 	if d.pressureReaped.Load() {
@@ -163,7 +184,6 @@ func (d *deadlineConn) armWriteDeadline(now time.Time) {
 	d.writeUntilNS.Store(target.UnixNano())
 }
 
-// shortenReadDeadline activates the progress-resetting half-close drain watchdog immediately.
 func (d *deadlineConn) shortenReadDeadline() {
 	d.draining.Store(true)
 	t := d.drainTimeout
@@ -184,8 +204,6 @@ func (d *deadlineConn) shortenReadDeadline() {
 	}
 }
 
-// triggerPressureReap immediately expires the socket read deadline so an idle slot hog
-// yields its semaphore slot in milliseconds under load.
 func (d *deadlineConn) triggerPressureReap() {
 	if !d.pressureReaped.CompareAndSwap(false, true) {
 		return
@@ -216,7 +234,6 @@ func (d *deadlineConn) Write(p []byte) (int, error) {
 	return d.Conn.Write(p)
 }
 
-// activeRelay tracks a live bidirectional relay for v6.3 stalled-handshake vs established-stream pressure reaping.
 type activeRelay struct {
 	localDC        *deadlineConn
 	remoteDC       *deadlineConn
@@ -226,13 +243,7 @@ type activeRelay struct {
 	pressureReaped atomic.Bool
 }
 
-func (r *activeRelay) touch() {
-	r.lastActivityNS.Store(time.Now().UnixNano())
-}
-
-func (r *activeRelay) touchAt(now time.Time) {
-	r.lastActivityNS.Store(now.UnixNano())
-}
+func (r *activeRelay) touchAt(now time.Time) { r.lastActivityNS.Store(now.UnixNano()) }
 
 func (r *activeRelay) idleFor(now time.Time) time.Duration {
 	ns := r.lastActivityNS.Load()
@@ -246,35 +257,20 @@ func (r *activeRelay) idleFor(now time.Time) time.Duration {
 	return d
 }
 
-// ProxyMetrics holds live data-plane counters for lightweight checks and unit tests.
-type ProxyMetrics struct {
+type ProxyAtomicSnapshot struct {
 	ActiveConns      int64
 	PeakConns        int64
 	QueuedConns      int64
 	SemaphoreRejects uint64
+	TotalBytesUp     uint64
+	TotalBytesDown   uint64
 	PressureReaps    uint64
 }
 
-// ProxySignals is the cumulative (never window-reset) saturation/stress snapshot used by the supervisor
-// to decide whether an E2E probe may be skipped.
-type ProxySignals struct {
-	ActiveConns      int64
-	MaxConns         int
-	QueuedConns      int64
-	SemaphoreRejects uint64
-	DrainTimeouts    uint64
-	AbruptErrors     uint64
-	PressureReaps    uint64
-}
-
-// ProxyWindowStats captures comprehensive zero-overhead window + cumulative telemetry.
 type ProxyWindowStats struct {
 	ActiveConns      int64
 	PeakConns        int64
 	QueuedConns      int64
-	QueueWaitP50MS   float64
-	QueueWaitP95MS   float64
-	DialPaced        uint64
 	SemaphoreRejects uint64
 	BytesUpWindow    uint64
 	BytesDownWindow  uint64
@@ -283,8 +279,6 @@ type ProxyWindowStats struct {
 	TotalConnsWindow uint64
 	DialOK           uint64
 	DialFail         uint64
-	DialRTTP50MS     float64
-	DialRTTP95MS     float64
 	HalfCloseClean   uint64
 	DrainTimeouts    uint64
 	IdleReaps        uint64
@@ -292,52 +286,33 @@ type ProxyWindowStats struct {
 	AbruptErrors     uint64
 }
 
-// ProxyServer is NetShaper's upstream traffic shaper and multiplexed SOCKS5 relay:
-//   - Configurable PMTU-safe copy buffer pool (16 KiB default, adaptive 8 KiB on 20.120.56.11 PMTU=576).
-//   - Global concurrency semaphore (default 64 SSH channels across pool) + deep browser-burst queue (128).
-//   - Serialized dial-launch pacer (dialLaunchMu across loopback DialContext when DialPaceInterval > 0)
-//     eliminating Windows 11 scheduler-jitter SYN collision races when dial pacing is enabled.
-//   - TCP_NODELAY + 8s TCPKeepAlive (< 15s CG-NAT drop) without touching SO_SNDBUF/SO_RCVBUF.
-//   - Streaming-aware two-tier pressure reaper: stalled handshakes (<=128B down, e.g. 0B zombies & 2B/13B SOCKS5 stalls)
-//     reap fast at PressureIdleTimeout (12s), while established SSE/WebChannel/HTTP2 streams (>128B down) survive
-//     20s under pressure (< 25s SemaphoreWaitTimeout) and 180s idle.
+// ProxyServer terminates RFC 1928 SOCKS5 on 127.0.0.1:1080 and multiplexes streams directly
+// over in-process SSH channels with v6.4's exact 64/128 shaping, oldest-idle-first two-tier
+// pressure reaper (20s < 25s deadlock-free), and adaptive 16 KiB / 8 KiB PMTU=576 pools.
 type ProxyServer struct {
-	cfg           Config
-	upstreamAddr  string
-	selector      UpstreamSelector
-	logger        *EventLogger
-	metrics       *MetricsEmitter
-	onDialFailure func(error)
-	onDialSuccess func()
+	cfg      Config
+	selector UpstreamSelector
+	logger   *EventLogger
+	metrics  *MetricsEmitter
 
-	copyBufSize       int
-	pmtu576BufSize    int
-	copyBufPool       sync.Pool
-	copyBufPool8K     sync.Pool
-	singlePMTU576Safe atomic.Bool
+	copyBufSize    int
+	pmtu576BufSize int
+	copyBufPool    sync.Pool
+	copyBufPool8K  sync.Pool
 
 	sem          chan struct{}
+	pressureWake chan struct{}
 	activeConns  atomic.Int64
 	peakConns    atomic.Int64
 	queuedConns  atomic.Int64
 	semRejects   atomic.Uint64
 	lastSatLogNS atomic.Int64
+	boundPort    atomic.Uint32
 
-	paceMu       sync.Mutex
-	dialLaunchMu sync.Mutex // v6.3: serializes loopback DialContext when DialPaceInterval > 0 to eliminate Win11 preemption races
-	nextDialAt   time.Time
-	lastDialAt   time.Time
-
-	dialPacedWindow    atomic.Uint64
-	totalDrainTimeouts atomic.Uint64
-	totalAbruptErrors  atomic.Uint64
-	totalPressureReaps atomic.Uint64
-	queueWaitMu        sync.Mutex
-	queueWaitSamplesMS []float64
-
-	// Verified WAN progress signal (updated ONLY after >= 12B received from remoteConn).
-	lastBytesMovedNS atomic.Int64
-
+	totalDrainTimeouts   atomic.Uint64
+	totalAbruptErrors    atomic.Uint64
+	totalPressureReaps   atomic.Uint64
+	lastBytesMovedNS     atomic.Int64
 	bytesUpWindow        atomic.Uint64
 	bytesDownWindow      atomic.Uint64
 	totalBytesUp         atomic.Uint64
@@ -351,9 +326,6 @@ type ProxyServer struct {
 	pressureReapsWindow  atomic.Uint64
 	abruptErrorsWindow   atomic.Uint64
 
-	dialRTTMu      sync.Mutex
-	dialRTTSamples []float64
-
 	relaysMu sync.Mutex
 	relays   map[*activeRelay]struct{}
 
@@ -366,39 +338,7 @@ type ProxyServer struct {
 	connWG     sync.WaitGroup
 }
 
-// NewProxyServer creates a single-upstream data plane forwarding LocalAddr -> upstreamAddr.
-func NewProxyServer(
-	cfg Config,
-	upstreamAddr string,
-	logger *EventLogger,
-	onDialFailure func(error),
-	onDialSuccess func(),
-) *ProxyServer {
-	if upstreamAddr == "" {
-		upstreamAddr = cfg.GHAddr()
-	}
-	return newProxyServerInternal(cfg, upstreamAddr, nil, logger, nil, onDialFailure, onDialSuccess)
-}
-
-// NewPooledProxyServer creates a multi-tunnel pool-backed v6.3 data plane with orthogonal NDJSON metrics.
-func NewPooledProxyServer(
-	cfg Config,
-	selector UpstreamSelector,
-	logger *EventLogger,
-	metrics *MetricsEmitter,
-) *ProxyServer {
-	return newProxyServerInternal(cfg, cfg.GHAddr(), selector, logger, metrics, nil, nil)
-}
-
-func newProxyServerInternal(
-	cfg Config,
-	upstreamAddr string,
-	selector UpstreamSelector,
-	logger *EventLogger,
-	metrics *MetricsEmitter,
-	onDialFailure func(error),
-	onDialSuccess func(),
-) *ProxyServer {
+func NewPooledProxyServer(cfg Config, selector UpstreamSelector, logger *EventLogger, metrics *MetricsEmitter) *ProxyServer {
 	bufSz := cfg.CopyBufferSize
 	if bufSz < 4096 {
 		bufSz = DefaultCopyBufferSize
@@ -416,55 +356,28 @@ func newProxyServerInternal(
 	}
 	p := &ProxyServer{
 		cfg:            cfg,
-		upstreamAddr:   upstreamAddr,
 		selector:       selector,
 		logger:         logger,
 		metrics:        metrics,
-		onDialFailure:  onDialFailure,
-		onDialSuccess:  onDialSuccess,
 		copyBufSize:    bufSz,
 		pmtu576BufSize: pmtuSz,
 		sem:            make(chan struct{}, maxActive),
+		pressureWake:   make(chan struct{}, 1),
 		conns:          make(map[net.Conn]struct{}),
 		relays:         make(map[*activeRelay]struct{}),
 	}
-	p.copyBufPool = sync.Pool{
-		New: func() any {
-			b := make([]byte, bufSz)
-			return &b
-		},
-	}
-	p.copyBufPool8K = sync.Pool{
-		New: func() any {
-			b := make([]byte, pmtuSz)
-			return &b
-		},
-	}
+	p.copyBufPool = sync.Pool{New: func() any { b := make([]byte, bufSz); return &b }}
+	p.copyBufPool8K = sync.Pool{New: func() any { b := make([]byte, pmtuSz); return &b }}
 	return p
 }
 
-// SetMetrics attaches an orthogonal NDJSON MetricsEmitter to an existing ProxyServer.
-func (p *ProxyServer) SetMetrics(m *MetricsEmitter) {
-	p.metrics = m
-}
-
-// SetSinglePMTU576Safe enables or disables adaptive 8 KiB copy buffer step-down for single-tunnel mode.
-func (p *ProxyServer) SetSinglePMTU576Safe(active bool) {
-	p.singlePMTU576Safe.Store(active)
-}
-
-func (p *ProxyServer) effectiveCopyBufSize(usePMTU576 bool) int {
-	if usePMTU576 && p.cfg.PMTU576SafeMode {
-		return p.pmtu576BufSize
-	}
-	return p.copyBufSize
-}
-
-// Start binds the client-facing listener and starts both the accept loop and pressure-reaper loop.
 func (p *ProxyServer) Start(ctx context.Context) (string, error) {
 	ln, err := net.Listen("tcp", p.cfg.LocalAddr())
 	if err != nil {
 		return "", err
+	}
+	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok {
+		p.boundPort.Store(uint32(tcpAddr.Port))
 	}
 	srvCtx, stopCancel := context.WithCancel(ctx)
 	p.mu.Lock()
@@ -479,12 +392,22 @@ func (p *ProxyServer) Start(ctx context.Context) (string, error) {
 	p.mu.Unlock()
 
 	p.acceptWG.Add(2)
-	go p.acceptLoop(srvCtx, ln)
-	go p.pressureReapLoop(srvCtx)
+	safeGo(p.logger, "proxy_accept", func() { p.acceptLoop(srvCtx, ln) })
+	safeGo(p.logger, "proxy_pressure_reaper", func() { p.pressureReapLoop(srvCtx) })
 	return ln.Addr().String(), nil
 }
 
-// effectivePressureIdleTimeout returns the active pressure idle limit clamped to <= IdleTimeout.
+func (p *ProxyServer) BoundPort() uint16 {
+	return uint16(p.boundPort.Load())
+}
+
+func (p *ProxyServer) effectiveCopyBufSize(usePMTU576 bool) int {
+	if usePMTU576 && p.cfg.PMTU576SafeMode {
+		return p.pmtu576BufSize
+	}
+	return p.copyBufSize
+}
+
 func (p *ProxyServer) effectivePressureIdleTimeout() time.Duration {
 	idle := p.cfg.IdleTimeout
 	if idle <= 0 {
@@ -497,7 +420,6 @@ func (p *ProxyServer) effectivePressureIdleTimeout() time.Duration {
 	return pi
 }
 
-// effectiveStreamingIdleTimeout returns the protected idle timeout for established streams (>128B down).
 func (p *ProxyServer) effectiveStreamingIdleTimeout() time.Duration {
 	idle := p.cfg.IdleTimeout
 	if idle <= 0 {
@@ -507,15 +429,12 @@ func (p *ProxyServer) effectiveStreamingIdleTimeout() time.Duration {
 	if st <= idle {
 		return idle
 	}
-	// If a caller/test explicitly lowered IdleTimeout below DefaultIdleTimeout without modifying
-	// StreamingIdleTimeout, respect the lowered IdleTimeout ceiling.
 	if idle < DefaultIdleTimeout && st == DefaultStreamingIdleTimeout {
 		return idle
 	}
 	return st
 }
 
-// effectiveStreamingPressureIdleTimeout returns the pressure idle timeout for established streams (>128B down).
 func (p *ProxyServer) effectiveStreamingPressureIdleTimeout() time.Duration {
 	pi := p.effectivePressureIdleTimeout()
 	stIdle := p.effectiveStreamingIdleTimeout()
@@ -529,7 +448,6 @@ func (p *ProxyServer) effectiveStreamingPressureIdleTimeout() time.Duration {
 	return sp
 }
 
-// isUnderPressure returns true when active slot utilization >= PressureThresholdPct or waiters are queued.
 func (p *ProxyServer) isUnderPressure() bool {
 	if p.queuedConns.Load() > 0 {
 		return true
@@ -560,7 +478,6 @@ func (p *ProxyServer) pressureReapLoop(ctx context.Context) {
 		<-ctx.Done()
 		return
 	}
-
 	tickInterval := pi / 4
 	if tickInterval < 25*time.Millisecond {
 		tickInterval = 25 * time.Millisecond
@@ -568,17 +485,45 @@ func (p *ProxyServer) pressureReapLoop(ctx context.Context) {
 	if tickInterval > 500*time.Millisecond {
 		tickInterval = 500 * time.Millisecond
 	}
-
-	ticker := time.NewTicker(tickInterval)
-	defer ticker.Stop()
+	tm := time.NewTimer(tickInterval)
+	if !tm.Stop() {
+		select {
+		case <-tm.C:
+		default:
+		}
+	}
+	defer tm.Stop()
 
 	for {
+		if !p.isUnderPressure() {
+			// Zero wakeups/hour while below 75% slot pressure and zero queued waiters.
+			select {
+			case <-ctx.Done():
+				return
+			case <-p.pressureWake:
+			}
+			continue
+		}
+		tm.Reset(tickInterval)
 		select {
 		case <-ctx.Done():
+			if !tm.Stop() {
+				select {
+				case <-tm.C:
+				default:
+				}
+			}
 			return
-		case <-ticker.C:
+		case <-tm.C:
 			p.sweepPressureIdleRelays()
 		}
+	}
+}
+
+func (p *ProxyServer) wakePressureReaper() {
+	select {
+	case p.pressureWake <- struct{}{}:
+	default:
 	}
 }
 
@@ -587,13 +532,7 @@ type relayVictim struct {
 	idle  time.Duration
 }
 
-// sweepPressureIdleRelays executes bounded, oldest-idle-first two-tier pressure reaping:
-//   - Tier 1 (Stalled Handshakes / Zombies <= StalledHandshakeMaxDownBytes, e.g. 0B or 2B/13B SOCKS5 stalls):
-//     reaped aggressively once idle >= PressureIdleTimeout (12s).
-//   - Tier 2 (Established SSE/WebChannel/HTTP2 streams > StalledHandshakeMaxDownBytes):
-//     reaped strictly oldest-idle-first ONLY up to the bounded slot deficit needed to return
-//     below the low-water mark (65% of MaxActiveConns, e.g. 41/64) plus queued demand, preventing
-//     mass-termination storms at 48/64 while guaranteeing deadlock-freedom at 64/64 saturation.
+// sweepPressureIdleRelays enforces oldest-idle-first bounded pressure reaping (lowWater = 65%).
 func (p *ProxyServer) sweepPressureIdleRelays() {
 	if !p.isUnderPressure() {
 		return
@@ -651,9 +590,7 @@ func (p *ProxyServer) sweepPressureIdleRelays() {
 	p.relaysMu.Unlock()
 
 	if len(stalledVictims) > 1 {
-		sort.Slice(stalledVictims, func(i, j int) bool {
-			return stalledVictims[i].idle > stalledVictims[j].idle
-		})
+		sort.Slice(stalledVictims, func(i, j int) bool { return stalledVictims[i].idle > stalledVictims[j].idle })
 	}
 	var reaped int64
 	for _, v := range stalledVictims {
@@ -670,9 +607,7 @@ func (p *ProxyServer) sweepPressureIdleRelays() {
 		return
 	}
 	if len(streamVictims) > 1 {
-		sort.Slice(streamVictims, func(i, j int) bool {
-			return streamVictims[i].idle > streamVictims[j].idle
-		})
+		sort.Slice(streamVictims, func(i, j int) bool { return streamVictims[i].idle > streamVictims[j].idle })
 	}
 	var reapedStreams int64
 	for _, v := range streamVictims {
@@ -687,66 +622,6 @@ func (p *ProxyServer) sweepPressureIdleRelays() {
 	}
 }
 
-// LastBytesMovedAt returns the timestamp of the most recent verified WAN downstream data transfer (>= 12B).
-func (p *ProxyServer) LastBytesMovedAt() time.Time {
-	ns := p.lastBytesMovedNS.Load()
-	if ns == 0 {
-		return time.Time{}
-	}
-	return time.Unix(0, ns)
-}
-
-// TotalBytes returns cumulative upstream and downstream bytes relayed by this ProxyServer instance.
-func (p *ProxyServer) TotalBytes() (up uint64, down uint64) {
-	return p.totalBytesUp.Load(), p.totalBytesDown.Load()
-}
-
-// Metrics returns current and peak active connection metrics, resetting the window peak if resetPeak is true.
-func (p *ProxyServer) Metrics(resetPeak bool) ProxyMetrics {
-	active := p.activeConns.Load()
-	var peak int64
-	if resetPeak {
-		peak = p.peakConns.Swap(active)
-		if active > peak {
-			peak = active
-		}
-	} else {
-		peak = p.peakConns.Load()
-	}
-	return ProxyMetrics{
-		ActiveConns:      active,
-		PeakConns:        peak,
-		QueuedConns:      p.queuedConns.Load(),
-		SemaphoreRejects: p.semRejects.Load(),
-		PressureReaps:    p.totalPressureReaps.Load(),
-	}
-}
-
-// Signals returns cumulative saturation and stress counters (never reset by SnapshotWindow).
-func (p *ProxyServer) Signals() ProxySignals {
-	return ProxySignals{
-		ActiveConns:      p.activeConns.Load(),
-		MaxConns:         p.cfg.MaxActiveConns,
-		QueuedConns:      p.queuedConns.Load(),
-		SemaphoreRejects: p.semRejects.Load(),
-		DrainTimeouts:    p.totalDrainTimeouts.Load(),
-		AbruptErrors:     p.totalAbruptErrors.Load(),
-		PressureReaps:    p.totalPressureReaps.Load(),
-	}
-}
-
-// ProxyAtomicSnapshot holds wait-free read-only data-plane counters for decoupled UI snapshots.
-type ProxyAtomicSnapshot struct {
-	ActiveConns      int64
-	PeakConns        int64
-	QueuedConns      int64
-	SemaphoreRejects uint64
-	TotalBytesUp     uint64
-	TotalBytesDown   uint64
-	PressureReaps    uint64
-}
-
-// AtomicTelemetry returns a wait-free snapshot of live data-plane counters via pure atomic loads (0 mutexes).
 func (p *ProxyServer) AtomicTelemetry() ProxyAtomicSnapshot {
 	if p == nil {
 		return ProxyAtomicSnapshot{}
@@ -762,69 +637,50 @@ func (p *ProxyServer) AtomicTelemetry() ProxyAtomicSnapshot {
 	}
 }
 
-// SnapshotWindow returns rich window metrics and atomically resets window counters when reset is true.
-func (p *ProxyServer) SnapshotWindow(reset bool) ProxyWindowStats {
-	m := p.Metrics(reset)
+func (p *ProxyServer) TotalBytes() (uint64, uint64) {
+	return p.totalBytesUp.Load(), p.totalBytesDown.Load()
+}
 
-	var (
-		bytesUp, bytesDown, totalConns, dialOK, dialFail uint64
-		halfClose, drainTO, idleReap, pressureReap       uint64
-		abrupt, dialPaced                                uint64
-		dialSamples                                      []float64
-		queueSamples                                     []float64
-	)
+func (p *ProxyServer) SnapshotWindow(reset bool) ProxyWindowStats {
+	active := p.activeConns.Load()
+	var peak int64
+	if reset {
+		peak = p.peakConns.Swap(active)
+		if active > peak {
+			peak = active
+		}
+	} else {
+		peak = p.peakConns.Load()
+	}
+	var bytesUp, bytesDown, totalConns, dialOK, dialFail, hc, drainTO, idleR, pressR, abrupt uint64
 	if reset {
 		bytesUp = p.bytesUpWindow.Swap(0)
 		bytesDown = p.bytesDownWindow.Swap(0)
 		totalConns = p.totalConnsWindow.Swap(0)
 		dialOK = p.dialOKWindow.Swap(0)
 		dialFail = p.dialFailWindow.Swap(0)
-		halfClose = p.halfCloseCleanWindow.Swap(0)
+		hc = p.halfCloseCleanWindow.Swap(0)
 		drainTO = p.drainTimeoutsWindow.Swap(0)
-		idleReap = p.idleReapsWindow.Swap(0)
-		pressureReap = p.pressureReapsWindow.Swap(0)
+		idleR = p.idleReapsWindow.Swap(0)
+		pressR = p.pressureReapsWindow.Swap(0)
 		abrupt = p.abruptErrorsWindow.Swap(0)
-		dialPaced = p.dialPacedWindow.Swap(0)
-
-		p.dialRTTMu.Lock()
-		dialSamples = append([]float64(nil), p.dialRTTSamples...)
-		p.dialRTTSamples = p.dialRTTSamples[:0]
-		p.dialRTTMu.Unlock()
 	} else {
 		bytesUp = p.bytesUpWindow.Load()
 		bytesDown = p.bytesDownWindow.Load()
 		totalConns = p.totalConnsWindow.Load()
 		dialOK = p.dialOKWindow.Load()
 		dialFail = p.dialFailWindow.Load()
-		halfClose = p.halfCloseCleanWindow.Load()
+		hc = p.halfCloseCleanWindow.Load()
 		drainTO = p.drainTimeoutsWindow.Load()
-		idleReap = p.idleReapsWindow.Load()
-		pressureReap = p.pressureReapsWindow.Load()
+		idleR = p.idleReapsWindow.Load()
+		pressR = p.pressureReapsWindow.Load()
 		abrupt = p.abruptErrorsWindow.Load()
-		dialPaced = p.dialPacedWindow.Load()
-
-		p.dialRTTMu.Lock()
-		dialSamples = append([]float64(nil), p.dialRTTSamples...)
-		p.dialRTTMu.Unlock()
 	}
-
-	p.queueWaitMu.Lock()
-	queueSamples = append([]float64(nil), p.queueWaitSamplesMS...)
-	if reset {
-		p.queueWaitSamplesMS = p.queueWaitSamplesMS[:0]
-	}
-	p.queueWaitMu.Unlock()
-
-	_, dialP50, dialP95, _ := computeRTTStats(dialSamples)
-	_, queueP50, queueP95, _ := computeRTTStats(queueSamples)
 	return ProxyWindowStats{
-		ActiveConns:      m.ActiveConns,
-		PeakConns:        m.PeakConns,
-		QueuedConns:      m.QueuedConns,
-		QueueWaitP50MS:   queueP50,
-		QueueWaitP95MS:   queueP95,
-		DialPaced:        dialPaced,
-		SemaphoreRejects: m.SemaphoreRejects,
+		ActiveConns:      active,
+		PeakConns:        peak,
+		QueuedConns:      p.queuedConns.Load(),
+		SemaphoreRejects: p.semRejects.Load(),
 		BytesUpWindow:    bytesUp,
 		BytesDownWindow:  bytesDown,
 		TotalBytesUp:     p.totalBytesUp.Load(),
@@ -832,38 +688,14 @@ func (p *ProxyServer) SnapshotWindow(reset bool) ProxyWindowStats {
 		TotalConnsWindow: totalConns,
 		DialOK:           dialOK,
 		DialFail:         dialFail,
-		DialRTTP50MS:     dialP50,
-		DialRTTP95MS:     dialP95,
-		HalfCloseClean:   halfClose,
+		HalfCloseClean:   hc,
 		DrainTimeouts:    drainTO,
-		IdleReaps:        idleReap,
-		PressureReaps:    pressureReap,
+		IdleReaps:        idleR,
+		PressureReaps:    pressR,
 		AbruptErrors:     abrupt,
 	}
 }
 
-func (p *ProxyServer) recordQueueWait(d time.Duration) {
-	ms := float64(d.Microseconds()) / 1000.0
-	p.queueWaitMu.Lock()
-	defer p.queueWaitMu.Unlock()
-	if len(p.queueWaitSamplesMS) >= 256 {
-		p.queueWaitSamplesMS = p.queueWaitSamplesMS[1:]
-	}
-	p.queueWaitSamplesMS = append(p.queueWaitSamplesMS, ms)
-}
-
-func (p *ProxyServer) recordDialRTT(d time.Duration) {
-	ms := float64(d.Microseconds()) / 1000.0
-	p.dialRTTMu.Lock()
-	defer p.dialRTTMu.Unlock()
-	if len(p.dialRTTSamples) >= 256 {
-		p.dialRTTSamples = p.dialRTTSamples[1:]
-	}
-	p.dialRTTSamples = append(p.dialRTTSamples, ms)
-}
-
-// Stop closes the listener synchronously, cancels in-flight dials/semaphore waits when forceCloseActive
-// is true, waits for accept/pressure loops to exit, and drains active handlers in <300ms.
 func (p *ProxyServer) Stop(forceCloseActive bool) {
 	p.mu.Lock()
 	if p.closing {
@@ -889,7 +721,6 @@ func (p *ProxyServer) Stop(forceCloseActive bool) {
 	if forceCloseActive && stopCancel != nil {
 		stopCancel()
 	}
-
 	if ln != nil {
 		_ = ln.Close()
 	}
@@ -908,14 +739,12 @@ func (p *ProxyServer) Stop(forceCloseActive bool) {
 		}
 		p.mu.Unlock()
 	}
-
 	p.connWG.Wait()
 }
 
 func (p *ProxyServer) acceptLoop(ctx context.Context, ln net.Listener) {
 	defer p.acceptWG.Done()
 	backoff := acceptBackoffMin
-
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -946,8 +775,7 @@ func (p *ProxyServer) acceptLoop(ctx context.Context, ln net.Listener) {
 		}
 		p.connWG.Add(1)
 		p.mu.Unlock()
-
-		go p.handleClient(ctx, conn)
+		safeGo(p.logger, "proxy_client", func() { p.handleClient(ctx, conn) })
 	}
 }
 
@@ -967,23 +795,18 @@ func (p *ProxyServer) untrackConn(c net.Conn) {
 	p.mu.Unlock()
 }
 
-// acquireSemaphore claims a global upstream slot. When saturated, enforces MaxQueuedConns
-// and triggers immediate pressure reaping of idle zombies before queueing up to SemaphoreWaitTimeout.
-func (p *ProxyServer) acquireSemaphore(ctx context.Context) (ok bool, waited time.Duration, reason string) {
+func (p *ProxyServer) acquireSemaphore(ctx context.Context) (bool, time.Duration, string) {
 	select {
 	case p.sem <- struct{}{}:
 		return true, 0, ""
 	default:
 	}
-
 	wait := p.cfg.SemaphoreWaitTimeout
 	if wait <= 0 {
 		return false, 0, "queue_disabled"
 	}
-
 	if maxQ := p.cfg.MaxQueuedConns; maxQ > 0 {
-		curQ := p.queuedConns.Add(1)
-		if curQ > int64(maxQ) {
+		if p.queuedConns.Add(1) > int64(maxQ) {
 			p.queuedConns.Add(-1)
 			return false, 0, "queue_full"
 		}
@@ -992,110 +815,20 @@ func (p *ProxyServer) acquireSemaphore(ctx context.Context) (ok bool, waited tim
 	}
 	defer p.queuedConns.Add(-1)
 
-	// Immediately wake the pressure reaper if any stalled handshake sockets have already exceeded PressureIdleTimeout.
+	p.wakePressureReaper()
 	p.sweepPressureIdleRelays()
 
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	queuedAt := time.Now()
-
 	select {
 	case p.sem <- struct{}{}:
-		w := time.Since(queuedAt)
-		p.recordQueueWait(w)
-		return true, w, ""
+		return true, time.Since(queuedAt), ""
 	case <-timer.C:
 		return false, time.Since(queuedAt), "queue_timeout"
 	case <-ctx.Done():
 		return false, time.Since(queuedAt), "shutdown"
 	}
-}
-
-// paceDial reserves the caller's FIFO dial slot when DialPaceInterval > 0.
-// Used together with pacedDialUpstream (which holds dialLaunchMu across loopback DialContext)
-// so Windows 11 goroutine preemption can NEVER collapse two consecutive dials onto Accept() < DialPaceInterval apart.
-func (p *ProxyServer) paceDial(ctx context.Context) (bool, time.Duration) {
-	interval := p.cfg.DialPaceInterval
-	if interval <= 0 {
-		return ctx.Err() == nil, 0
-	}
-
-	paceStart := time.Now()
-	p.paceMu.Lock()
-	now := time.Now()
-	slot := p.nextDialAt
-	if slot.Before(now) {
-		slot = now
-	}
-	p.nextDialAt = slot.Add(interval)
-	p.paceMu.Unlock()
-
-	if d := time.Until(slot); d > 0 {
-		p.dialPacedWindow.Add(1)
-		timer := time.NewTimer(d)
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
-			return false, time.Since(paceStart)
-		}
-		timer.Stop()
-	}
-	return ctx.Err() == nil, time.Since(paceStart)
-}
-
-// pacedDialUpstream executes the loopback upstream dial with strict inter-dial spacing when DialPaceInterval > 0.
-// Holding dialLaunchMu across the sub-millisecond loopback DialContext AND stamping lastDialAt AFTER DialContext
-// returns eliminates the v6.2 Windows 11 scheduler-preemption gap that caused 552us Accept() collisions in UT-17/ST-12.
-func (p *ProxyServer) pacedDialUpstream(ctx context.Context, targetAddr string) (net.Conn, time.Duration, time.Duration, error) {
-	interval := p.cfg.DialPaceInterval
-	if interval <= 0 {
-		dialStart := time.Now()
-		dialCtx, cancelDial := context.WithTimeout(ctx, p.cfg.DialTimeout)
-		dialer := &net.Dialer{Timeout: p.cfg.DialTimeout}
-		conn, err := dialer.DialContext(dialCtx, "tcp", targetAddr)
-		cancelDial()
-		return conn, 0, time.Since(dialStart), err
-	}
-
-	paceStart := time.Now()
-	paceOK, _ := p.paceDial(ctx)
-	if !paceOK {
-		return nil, time.Since(paceStart), 0, ctx.Err()
-	}
-
-	p.dialLaunchMu.Lock()
-	defer p.dialLaunchMu.Unlock()
-
-	if err := ctx.Err(); err != nil {
-		return nil, time.Since(paceStart), 0, err
-	}
-
-	if !p.lastDialAt.IsZero() {
-		if wait := p.lastDialAt.Add(interval).Sub(time.Now()); wait > 0 {
-			p.dialPacedWindow.Add(1)
-			timer := time.NewTimer(wait)
-			select {
-			case <-timer.C:
-			case <-ctx.Done():
-				timer.Stop()
-				return nil, time.Since(paceStart), 0, ctx.Err()
-			}
-			timer.Stop()
-		}
-	}
-
-	paceDur := time.Since(paceStart)
-	dialStart := time.Now()
-	dialCtx, cancelDial := context.WithTimeout(ctx, p.cfg.DialTimeout)
-	dialer := &net.Dialer{Timeout: p.cfg.DialTimeout}
-	conn, err := dialer.DialContext(dialCtx, "tcp", targetAddr)
-	cancelDial()
-	dialDur := time.Since(dialStart)
-	// Stamp lastDialAt AFTER DialContext completes so the next goroutine cannot even start DialContext
-	// until >= interval has elapsed after this dial's SYN+ACK reached upstream Accept().
-	p.lastDialAt = time.Now()
-	return conn, paceDur, dialDur, err
 }
 
 func (p *ProxyServer) recordActiveDelta(delta int64) {
@@ -1107,33 +840,13 @@ func (p *ProxyServer) recordActiveDelta(delta int64) {
 				break
 			}
 		}
+		if p.isUnderPressure() {
+			p.wakePressureReaper()
+		}
 	}
 }
 
-func (p *ProxyServer) logSemaphoreSaturated(reason string) {
-	if p.logger == nil {
-		return
-	}
-	now := time.Now().UnixNano()
-	prev := p.lastSatLogNS.Load()
-	if now-prev < int64(5*time.Second) {
-		return
-	}
-	if p.lastSatLogNS.CompareAndSwap(prev, now) {
-		p.logger.Log("SEMAPHORE_SATURATED", map[string]any{
-			"reason":            reason,
-			"max_conns":         p.cfg.MaxActiveConns,
-			"active_conns":      p.activeConns.Load(),
-			"queued_conns":      p.queuedConns.Load(),
-			"semaphore_rejects": p.semRejects.Load(),
-			"pressure_reaps":    p.totalPressureReaps.Load(),
-		})
-	}
-}
-
-// tuneTCPConn applies TCP_NODELAY and 8s keepalive (< 15s CG-NAT silent drop)
-// without explicitly setting SO_RCVBUF/SO_SNDBUF (preserving Windows 11 Receive Window Auto-Tuning).
-func (p *ProxyServer) tuneTCPConn(c net.Conn) {
+func (p *ProxyServer) tuneLocalTCPConn(c net.Conn) {
 	tc, ok := c.(*net.TCPConn)
 	if !ok {
 		return
@@ -1155,7 +868,6 @@ func (p *ProxyServer) handleClient(ctx context.Context, localConn net.Conn) {
 	if !acquired {
 		if ctx.Err() == nil {
 			p.semRejects.Add(1)
-			p.logSemaphoreSaturated(rejectReason)
 			if p.metrics != nil {
 				p.metrics.EmitConn(ConnMetric{
 					QueueWaitMS:     float64(queueWait.Microseconds()) / 1000.0,
@@ -1176,53 +888,67 @@ func (p *ProxyServer) handleClient(ctx context.Context, localConn net.Conn) {
 		return
 	}
 	defer p.untrackConn(localConn)
+	p.tuneLocalTCPConn(localConn)
 
-	p.tuneTCPConn(localConn)
-
-	// Acquire upstream endpoint (either pool-routed hysteresis/weighted lease or static single-tunnel address).
-	tunnelID := "tunnel-1"
-	targetAddr := p.upstreamAddr
-	usePMTU576 := p.singlePMTU576Safe.Load()
-	var lease UpstreamLease
-	if p.selector != nil {
-		var leaseErr error
-		lease, leaseErr = p.selector.AcquireEndpoint(ctx)
-		if leaseErr != nil {
-			p.dialFailWindow.Add(1)
-			if p.metrics != nil {
-				p.metrics.EmitConn(ConnMetric{
-					QueueWaitMS:     float64(queueWait.Microseconds()) / 1000.0,
-					CloseReason:     "no_healthy_tunnel",
-					CopyBufferBytes: p.copyBufSize,
-				})
-			}
-			return
-		}
-		defer lease.Release()
-		tunnelID = lease.TunnelID
-		targetAddr = lease.Addr
-		usePMTU576 = lease.PMTU576Safe
+	// Terminate RFC 1928 SOCKS5 handshake locally (UDP->0x07, self-loop->0x02, preserves domain).
+	req, hsErr := PerformSOCKS5ServerHandshake(localConn, p.BoundPort(), p.cfg.SOCKS5HandshakeTimeout)
+	if hsErr != nil {
+		return
 	}
-	effBufSz := p.effectiveCopyBufSize(usePMTU576)
+	targetAddr := net.JoinHostPort(req.Host, strconv.Itoa(int(req.Port)))
 
-	remoteConn, paceDur, dialDur, err := p.pacedDialUpstream(ctx, targetAddr)
+	if p.selector == nil {
+		writeSOCKS5Reply(localConn, socks5RepGeneralFailure)
+		return
+	}
+	lease, leaseErr := p.selector.AcquireEndpoint(ctx)
+	if leaseErr != nil {
+		p.dialFailWindow.Add(1)
+		writeSOCKS5Reply(localConn, socks5RepNetUnreachable)
+		if p.metrics != nil {
+			p.metrics.EmitConn(ConnMetric{
+				TargetAddr:      targetAddr,
+				QueueWaitMS:     float64(queueWait.Microseconds()) / 1000.0,
+				CloseReason:     "no_healthy_tunnel",
+				CopyBufferBytes: p.copyBufSize,
+			})
+		}
+		return
+	}
+	defer lease.Release()
+
+	effBufSz := p.effectiveCopyBufSize(lease.PMTU576Safe)
+	dialStart := time.Now()
+	dialCtx, cancelDial := context.WithTimeout(ctx, p.cfg.DialTimeout)
+	remoteConn, err := lease.DialTarget(dialCtx, req.Host, req.Port)
+	cancelDial()
+	dialDur := time.Since(dialStart)
 	if err != nil {
 		if ctx.Err() != nil {
 			return
 		}
 		p.dialFailWindow.Add(1)
-		if p.selector != nil {
-			p.selector.NotifyDialFailure(tunnelID, err)
+		if isRemoteDestinationOpenErr(err) {
+			writeSOCKS5Reply(localConn, remoteDestinationOpenSOCKS5Rep(err))
+			if p.metrics != nil {
+				p.metrics.EmitConn(ConnMetric{
+					TunnelID:        lease.TunnelID,
+					TargetAddr:      targetAddr,
+					QueueWaitMS:     float64(queueWait.Microseconds()) / 1000.0,
+					DialRTTMS:       float64(dialDur.Microseconds()) / 1000.0,
+					CloseReason:     "remote_dest_rejected",
+					CopyBufferBytes: effBufSz,
+				})
+			}
+			return
 		}
-		if p.onDialFailure != nil {
-			p.onDialFailure(err)
-		}
+		p.selector.NotifyDialFailure(lease.TunnelID, err)
+		writeSOCKS5Reply(localConn, mapDialErrorToSOCKS5Rep(err))
 		if p.metrics != nil {
 			p.metrics.EmitConn(ConnMetric{
-				TunnelID:        tunnelID,
-				UpstreamAddr:    targetAddr,
+				TunnelID:        lease.TunnelID,
+				TargetAddr:      targetAddr,
 				QueueWaitMS:     float64(queueWait.Microseconds()) / 1000.0,
-				DialPaceMS:      float64(paceDur.Microseconds()) / 1000.0,
 				DialRTTMS:       float64(dialDur.Microseconds()) / 1000.0,
 				CloseReason:     "dial_fail",
 				CopyBufferBytes: effBufSz,
@@ -1231,13 +957,7 @@ func (p *ProxyServer) handleClient(ctx context.Context, localConn net.Conn) {
 		return
 	}
 	p.dialOKWindow.Add(1)
-	p.recordDialRTT(dialDur)
-	if p.selector != nil {
-		p.selector.NotifyDialSuccess(tunnelID, dialDur)
-	}
-	if p.onDialSuccess != nil {
-		p.onDialSuccess()
-	}
+	p.selector.NotifyDialSuccess(lease.TunnelID, dialDur)
 	defer remoteConn.Close()
 
 	if !p.trackConn(remoteConn) {
@@ -1245,16 +965,15 @@ func (p *ProxyServer) handleClient(ctx context.Context, localConn net.Conn) {
 	}
 	defer p.untrackConn(remoteConn)
 
-	p.tuneTCPConn(remoteConn)
+	writeSOCKS5Reply(localConn, socks5RepSucceeded)
 
 	activeStart := time.Now()
-	bytesUp, bytesDown, closeReason, pressureReaped := p.relayBidirectional(localConn, remoteConn, tunnelID, usePMTU576)
+	bytesUp, bytesDown, closeReason, pressureReaped := p.relayBidirectional(localConn, remoteConn, lease.TunnelID, lease.PMTU576Safe)
 	if p.metrics != nil {
 		p.metrics.EmitConn(ConnMetric{
-			TunnelID:        tunnelID,
-			UpstreamAddr:    targetAddr,
+			TunnelID:        lease.TunnelID,
+			TargetAddr:      targetAddr,
 			QueueWaitMS:     float64(queueWait.Microseconds()) / 1000.0,
-			DialPaceMS:      float64(paceDur.Microseconds()) / 1000.0,
 			DialRTTMS:       float64(dialDur.Microseconds()) / 1000.0,
 			ActiveMS:        float64(time.Since(activeStart).Microseconds()) / 1000.0,
 			BytesUp:         bytesUp,
@@ -1283,9 +1002,8 @@ func (p *ProxyServer) relayBidirectional(localConn, remoteConn net.Conn, tunnelI
 
 	var connUpBytes atomic.Uint64
 	var connDownBytes atomic.Int64
-
 	relay := &activeRelay{}
-	relay.touch()
+	relay.touchAt(time.Now())
 
 	var (
 		wg              sync.WaitGroup
@@ -1295,6 +1013,8 @@ func (p *ProxyServer) relayBidirectional(localConn, remoteConn net.Conn, tunnelI
 		closeReasonMu   sync.Mutex
 		closeReason     = "half_close_clean"
 	)
+
+	downNotifier, _ := p.selector.(downstreamWANNotifier)
 
 	var localDC, remoteDC *deadlineConn
 	localDC = &deadlineConn{
@@ -1309,6 +1029,10 @@ func (p *ProxyServer) relayBidirectional(localConn, remoteConn net.Conn, tunnelI
 			connUpBytes.Add(uint64(n))
 			p.bytesUpWindow.Add(uint64(n))
 			p.totalBytesUp.Add(uint64(n))
+			p.lastBytesMovedNS.Store(now.UnixNano())
+			if p.selector != nil {
+				p.selector.NotifyWANBytes(tunnelID, uint64(n))
+			}
 			if !downClean.Load() {
 				remoteDC.refreshReadDeadline(now)
 			}
@@ -1338,6 +1062,9 @@ func (p *ProxyServer) relayBidirectional(localConn, remoteConn net.Conn, tunnelI
 				if p.selector != nil {
 					p.selector.NotifyWANBytes(tunnelID, uint64(n))
 				}
+				if downNotifier != nil {
+					downNotifier.NotifyDownstreamWANBytes(tunnelID, uint64(n))
+				}
 			}
 		},
 	}
@@ -1352,8 +1079,6 @@ func (p *ProxyServer) relayBidirectional(localConn, remoteConn net.Conn, tunnelI
 		delete(p.relays, relay)
 		p.relaysMu.Unlock()
 	}()
-
-	wg.Add(2)
 
 	classifyErr := func(dc *deadlineConn, err error) {
 		if !recordedOutcome.CompareAndSwap(false, true) {
@@ -1395,12 +1120,11 @@ func (p *ProxyServer) relayBidirectional(localConn, remoteConn net.Conn, tunnelI
 		bufPool = &p.copyBufPool8K
 	}
 
-	// Direction 1: local -> remote
-	go func() {
+	wg.Add(2)
+	safeGo(p.logger, "relay_up", func() {
 		defer wg.Done()
 		bufPtr := bufPool.Get().(*[]byte)
 		defer bufPool.Put(bufPtr)
-
 		_, err := io.CopyBuffer(remoteDC, localDC, *bufPtr)
 		if err == nil {
 			upClean.Store(true)
@@ -1413,14 +1137,11 @@ func (p *ProxyServer) relayBidirectional(localConn, remoteConn net.Conn, tunnelI
 			_ = localConn.Close()
 			_ = remoteConn.Close()
 		}
-	}()
-
-	// Direction 2: remote -> local
-	go func() {
+	})
+	safeGo(p.logger, "relay_down", func() {
 		defer wg.Done()
 		bufPtr := bufPool.Get().(*[]byte)
 		defer bufPool.Put(bufPtr)
-
 		_, err := io.CopyBuffer(localDC, remoteDC, *bufPtr)
 		if err == nil {
 			downClean.Store(true)
@@ -1433,9 +1154,9 @@ func (p *ProxyServer) relayBidirectional(localConn, remoteConn net.Conn, tunnelI
 			_ = remoteConn.Close()
 			_ = localConn.Close()
 		}
-	}()
-
+	})
 	wg.Wait()
+
 	if upClean.Load() && downClean.Load() {
 		p.halfCloseCleanWindow.Add(1)
 	}
