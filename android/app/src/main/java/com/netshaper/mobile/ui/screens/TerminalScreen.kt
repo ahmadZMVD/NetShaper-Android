@@ -2,7 +2,6 @@ package com.netshaper.mobile.ui.screens
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
@@ -408,7 +407,7 @@ fun TerminalScreen(viewModel: NetShaperViewModel) {
                         }
 
                         val showJumpToBottom = logs.isNotEmpty() && (!autoFollow || !isAtBottom)
-                        AnimatedVisibility(
+                        androidx.compose.animation.AnimatedVisibility(
                             visible = showJumpToBottom,
                             enter = fadeIn(),
                             exit = fadeOut(),
